@@ -255,6 +255,19 @@ internal static class XmlParserHarness
         const string code6 = "{\"Records\":[{\"MemAddr\":3,\"Code\":6}]}";
         string[] rows6 = myJson.GetArrayResult(code6, out bool above6);
         Check("25. код 6 не считается замером", !above6 && rows6[0] == null);
+
+        // P2.3: различаем корректный ответ, ошибку разбора и отсутствие LastRecord.
+        string last = myJson.GetCountMessage("{\"LastRecord\":{\"MemAddr\":16530}}", out string pollError);
+        Check("25a. GetCountMessage: корректный ответ", last == "16530" && pollError == null,
+            $"{last}|{pollError}");
+
+        string bad = myJson.GetCountMessage("Message :Connection refused", out string badError);
+        Check("25b. GetCountMessage: не-JSON отдаёт причину", bad == "" && !string.IsNullOrEmpty(badError),
+            badError);
+
+        string missing = myJson.GetCountMessage("{\"QTY\":1}", out string missingError);
+        Check("25c. GetCountMessage: нет LastRecord отдаёт причину",
+            missing == "" && !string.IsNullOrEmpty(missingError), missingError);
     }
 
     private static void SettingsTests()

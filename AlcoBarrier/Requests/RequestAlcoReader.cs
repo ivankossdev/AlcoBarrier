@@ -15,6 +15,11 @@ namespace AlcoBarrier
         private readonly string IpAddress;
         private bool _disposed;
 
+        // ИЗМЕНЕНО (P2): ошибки транспорта и разбора логируются один раз на серию,
+        // а не на каждый опрос (он идёт каждые 250 мс).
+        private bool _transportErrorLogged;
+        private bool _parseErrorLogged;
+
         public RequestAlcoReader(string ip)
         {
             IpAddress = ip;
@@ -34,18 +39,30 @@ namespace AlcoBarrier
                 using (var content = new ByteArrayContent(messageToBytes))
                 using (HttpResponseMessage response = await client.PostAsync($"http://{IpAddress}:443/cmd", content))
                 {
-                    response.EnsureSuccessStatusCode();
+                    // ИЗМЕНЕНО (P2): вместо EnsureSuccessStatusCode читаем тело ошибки —
+                    // по нему видно, что именно ответило устройство.
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        string body = await ReadBodySnippetAsync(response);
+                        throw new HttpRequestException(
+                            $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}: {body}");
+                    }
+
                     responseBody = await response.Content.ReadAsStringAsync();
                 }
+
+                _transportErrorLogged = false;
             }
             catch (Exception e)
             {
+                if (!_transportErrorLogged)
+                {
+                    _transportErrorLogged = true;
+                    Logger.Warning($"AlcoReader {Snippet(request, 120)}: {e.Message}");
+                }
+
                 responseBody = $"Message :{e.Message}";
             }
-
-
-            // Временный вывод сообщения в файл
-            //Logger.Info($"AlcoReader raw response: {responseBody}");
 
             return GetNode(responseBody);
         }
@@ -56,14 +73,44 @@ namespace AlcoBarrier
             {
                 JsonNode forecastNode = JsonNode.Parse(responseBody);
                 var options = new JsonSerializerOptions { WriteIndented = true };
+                _parseErrorLogged = false;
                 return forecastNode.ToJsonString(options);
             }
             catch (Exception e)
             {
-                Console.WriteLine(e);
+                // Строка "Message :..." — это уже ошибка транспорта, её повторно не логируем.
+                bool transportFailure = responseBody != null &&
+                                        responseBody.StartsWith("Message :", StringComparison.Ordinal);
+
+                if (!transportFailure && !_parseErrorLogged)
+                {
+                    _parseErrorLogged = true;
+                    Logger.Warning($"AlcoReader: ответ не является JSON ({Snippet(responseBody)}): {e.Message}");
+                }
             }
 
             return responseBody;
+        }
+
+        private static async Task<string> ReadBodySnippetAsync(HttpResponseMessage response)
+        {
+            try
+            {
+                return Snippet(await response.Content.ReadAsStringAsync());
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        internal static string Snippet(string text, int max = 300)
+        {
+            if (string.IsNullOrEmpty(text))
+                return string.Empty;
+
+            string oneLine = text.Replace("\r", " ").Replace("\n", " ").Trim();
+            return oneLine.Length <= max ? oneLine : oneLine.Substring(0, max) + "…";
         }
 
         public void Dispose()

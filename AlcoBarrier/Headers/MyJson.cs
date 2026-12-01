@@ -32,13 +32,22 @@ namespace AlcoBarrier
             }
             catch (Exception ex)
             {
-                Console.WriteLine(ex);
+                // ИЗМЕНЕНО (P2): Console.WriteLine в WinExe не виден — пишем в лог.
+                Logger.Error($"MyJson.CmdTypeHeader({command}): не удалось собрать JSON-команду", ex);
             }
             return "Not Result";
         }
 
-        public string GetCountMessage(string jsonString)
+        /// <summary>
+        /// Адрес последней записи в памяти устройства.
+        /// ИЗМЕНЕНО (P2): наружу отдаётся причина ошибки, чтобы вызывающий код мог
+        /// отличить «нет связи» от «устройство вернуло некорректный ответ».
+        /// Логирование здесь не выполняется: метод вызывается на каждом опросе (250 мс),
+        /// сообщение пишет вызывающий — один раз на серию ошибок.
+        /// </summary>
+        public string GetCountMessage(string jsonString, out string error)
         {
+            error = null;
             string Result = string.Empty;
             try
             {
@@ -47,7 +56,7 @@ namespace AlcoBarrier
             }
             catch (Exception ex)
             {
-                Console.WriteLine(ex);
+                error = $"{ex.GetType().Name}: {ex.Message}";
             }
             return Result;
         }
@@ -118,7 +127,14 @@ namespace AlcoBarrier
             }
             catch (Exception ex)
             {
-                Console.WriteLine(ex);
+                // ИЗМЕНЕНО (P2): вместо Console.WriteLine — лог с контекстом.
+                // Если это строка "Message :..." от RequestAlcoReader, то сбой уже
+                // залогирован как транспортная ошибка — не дублируем.
+                if (!IsTransportError(jsonString))
+                {
+                    Logger.Warning($"MyJson.GetArrayResult: не удалось разобрать запись устройства " +
+                                   $"(длина ответа {jsonString?.Length ?? 0}): {ex.Message}");
+                }
             }
 
             return Message;
@@ -138,9 +154,19 @@ namespace AlcoBarrier
             }
             catch (Exception ex)
             {
-                Console.WriteLine(ex);
+                // ИЗМЕНЕНО (P2): Console.WriteLine заменён на лог; транспортные ошибки
+                // ("Message :...") не логируем повторно.
+                if (!IsTransportError(jsonString))
+                    Logger.Warning($"MyJson.GetInfoAlcoBarrier: некорректный ответ устройства: {ex.Message}");
             }
+
             return Result;
+        }
+
+        /// <summary>Ответ AlcoReader, сформированный при ошибке транспорта, а не JSON от устройства.</summary>
+        private static bool IsTransportError(string text)
+        {
+            return text != null && text.StartsWith("Message :", StringComparison.Ordinal);
         }
 
         /// <summary>

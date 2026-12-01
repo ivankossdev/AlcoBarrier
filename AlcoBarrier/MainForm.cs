@@ -241,14 +241,21 @@ namespace AlcoBarrier
                     string result = await AlcoReader.GetRequestCmd(myJson.CmdTypeHeader("getLogInf"));
                     if (token.IsCancellationRequested) return;
 
-                    string lastRecord = myJson.GetCountMessage(result);
+                    string lastRecord = myJson.GetCountMessage(result, out string pollError);
 
                     if (string.IsNullOrEmpty(lastRecord))
                     {
                         consecutiveFailures++;
                         if (consecutiveFailures == 1)
                         {
-                            Logger.Warning("AlcoReader connection lost");
+                            // ИЗМЕНЕНО (P2): различаем «нет связи» и «устройство ответило
+                            // некорректно/пусто» — раньше любой сбой выглядел как connection lost.
+                            if (result != null && result.StartsWith("Message :", StringComparison.Ordinal))
+                                Logger.Warning("AlcoReader connection lost");
+                            else if (!string.IsNullOrEmpty(pollError))
+                                Logger.Warning($"AlcoReader: некорректный ответ getLogInf ({pollError})");
+                            else
+                                Logger.Warning("AlcoReader: пустой ответ getLogInf");
                         }
                     }
                     else

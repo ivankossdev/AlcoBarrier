@@ -41,9 +41,18 @@ namespace AlcoBarrier
 
                 using (HttpResponseMessage response = await client.GetAsync($"http://{IpAddress}/restApi/v2/SystemInfo", token))
                 {
-                    response.EnsureSuccessStatusCode();
-                    string responseBody = await response.Content.ReadAsStringAsync();
-                    MyResult = $"{InnerageXmlParser.GetElementText(responseBody, "SystemInfo")}";
+                    // ИЗМЕНЕНО (P2): при не-2xx логируем код и тело ответа — раньше причина терялась.
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        string body = await ReadBodySnippetAsync(response);
+                        Logger.Warning($"Innerage SystemInfo: HTTP {(int)response.StatusCode} {response.ReasonPhrase}; тело: {body}");
+                        MyResult = $"Innerage HTTP {(int)response.StatusCode} {response.ReasonPhrase}";
+                    }
+                    else
+                    {
+                        string responseBody = await response.Content.ReadAsStringAsync();
+                        MyResult = $"{InnerageXmlParser.GetElementText(responseBody, "SystemInfo")}";
+                    }
                 }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -73,9 +82,16 @@ namespace AlcoBarrier
 
                 using (HttpResponseMessage response = await client.GetAsync($"http://{IpAddress}/restApi/v2/User/User?FullObject=True", token))
                 {
-                    response.EnsureSuccessStatusCode();
-                    string responseBody = await response.Content.ReadAsStringAsync();
-                    MyResult = responseBody;
+                    // ИЗМЕНЕНО (P2): не-2xx — логируем код и тело и возвращаем null,
+                    // чтобы база сотрудников не перезаписывалась.
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        string body = await ReadBodySnippetAsync(response);
+                        Logger.Warning($"GetDictUsers: HTTP {(int)response.StatusCode} {response.ReasonPhrase}; тело: {body}");
+                        return null;
+                    }
+
+                    MyResult = await response.Content.ReadAsStringAsync();
                 }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -129,12 +145,20 @@ namespace AlcoBarrier
                 using (var content = new ByteArrayContent(messageToBytes))
                 using (HttpResponseMessage response = await client.PostAsync($"http://{IpAddress}/restApi/v2/User/AddOrUpdate", content, token))
                 {
-                    response.EnsureSuccessStatusCode();
-                    string responseBody = await response.Content.ReadAsStringAsync();
-                    MyResult = $"{InnerageXmlParser.GetElementText(responseBody, "CommandProgress")}";
+                    // ИЗМЕНЕНО (P2): код и тело ошибки попадают в итоговое сообщение,
+                    // которое пишется в лог как Warning.
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        string body = await ReadBodySnippetAsync(response);
+                        MyResult = $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}: {body}";
+                    }
+                    else
+                    {
+                        string responseBody = await response.Content.ReadAsStringAsync();
+                        MyResult = $"{InnerageXmlParser.GetElementText(responseBody, "CommandProgress")}";
+                        completed = true;
+                    }
                 }
-
-                completed = true;
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
@@ -153,6 +177,19 @@ namespace AlcoBarrier
                 Logger.Warning($"BlockedUser set={set}, address={UserData[3]} не выполнено: {MyResult}");
 
             return completed;
+        }
+
+        /// <summary>Читает тело ответа для диагностики (обрезанное, в одну строку).</summary>
+        private static async Task<string> ReadBodySnippetAsync(HttpResponseMessage response)
+        {
+            try
+            {
+                return RequestAlcoReader.Snippet(await response.Content.ReadAsStringAsync());
+            }
+            catch
+            {
+                return string.Empty;
+            }
         }
 
         public void Dispose()
