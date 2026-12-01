@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -17,6 +18,7 @@ internal static class XmlParserHarness
     private static int _failed;
     private static MethodInfo _parseCards;
     private static MethodInfo _elementText;
+    private static MethodInfo _getNextPageUrl;
     private static MethodInfo _buildCommand;
 
     private static int Main()
@@ -29,20 +31,23 @@ internal static class XmlParserHarness
 
         _parseCards = parser.GetMethod("ParseUserCards", flags);
         _elementText = parser.GetMethod("GetElementText", flags);
+        _getNextPageUrl = parser.GetMethod("GetNextPageUrl", flags);
 
         Type commandBuilder = assembly.GetType("AlcoBarrier.InnerageCommandBuilder", true);
         _buildCommand = commandBuilder.GetMethod("BuildCardStateCommand", flags);
 
-        if (_parseCards == null || _elementText == null || _buildCommand == null)
+        if (_parseCards == null || _elementText == null || _getNextPageUrl == null || _buildCommand == null)
         {
             Console.WriteLine("Не найдены методы InnerageXmlParser/InnerageCommandBuilder — харнесс не соответствует сборке.");
             return 99;
         }
 
         CardsTests();
+        PaginationTests();
         ElementTextTests();
         CommandBuilderTests();
         MeasurementTests();
+        DeviceEventTests();
         SettingsTests();
         LogRotationTests();
 
@@ -170,6 +175,28 @@ internal static class XmlParserHarness
         }
     }
 
+    private static void PaginationTests()
+    {
+        const string paged =
+            "<PagedQueryResult><TotalRecords>1262</TotalRecords><Page>1</Page><PageSize>1000</PageSize>" +
+            "<NextPageUrl>http://host/restApi/v2/User/User?Page=2&amp;PageSize=1000&amp;FullObject=true&amp;</NextPageUrl>" +
+            "</PagedQueryResult>";
+
+        Check("1d. NextPageUrl извлекается и разэкранируется",
+            NextPageUrl(paged) == "http://host/restApi/v2/User/User?Page=2&PageSize=1000&FullObject=true&",
+            NextPageUrl(paged));
+
+        Check("1e. без NextPageUrl возвращается null",
+            NextPageUrl("<PagedQueryResult><TotalRecords>0</TotalRecords></PagedQueryResult>") == null);
+
+        Check("1f. битый XML не даёт URL", NextPageUrl("<PagedQueryResult>") == null);
+    }
+
+    private static string NextPageUrl(string xml)
+    {
+        return (string)_getNextPageUrl.Invoke(null, new object[] { xml });
+    }
+
     private static void ElementTextTests()
     {
         Check("14. GetElementText собирает текст вложенных узлов",
@@ -235,7 +262,7 @@ internal static class XmlParserHarness
 
     private static void MeasurementTests()
     {
-        var myJson = new MyJson();
+        var myJson = new MyJson(Path.GetTempPath());
 
         const string code4 =
             "{\"Records\":[{\"MemAddr\":1,\"Date\":\"2026-01-01\",\"Time\":\"10:00:00\"," +
@@ -268,6 +295,94 @@ internal static class XmlParserHarness
         string missing = myJson.GetCountMessage("{\"QTY\":1}", out string missingError);
         Check("25c. GetCountMessage: нет LastRecord отдаёт причину",
             missing == "" && !string.IsNullOrEmpty(missingError), missingError);
+    }
+
+    private static void DeviceEventTests()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "alcobarrier-events-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+
+        try
+        {
+            var employees = new EmloeyesDB("employees") { Path = dir };
+            employees.CreateDB();
+            employees.ReplaceAll(new List<EmployeeCard>
+            {
+                new EmployeeCard
+                {
+                    UserName = "Иван",
+                    UserAddress = "U1",
+                    CardNumber = "1A0000000000000000159E04",
+                    CardData = "1A0000000000000000159E04",
+                    CardId = "cid1",
+                    CardTemplate = "tpl1"
+                }
+            });
+
+            var myJson = new MyJson(dir);
+
+            const string cardEvent =
+                "{\"Records\":[{\"MemAddr\":10,\"Date\":\"2026-12-01\",\"Time\":\"10:00:00\"," +
+                "\"Code\":9,\"DescrRU\":\"Информация о карте доступа\",\"WiegandLSB\":40452}]}";
+            DeviceEvent cardInfo = myJson.GetDeviceEvent(cardEvent);
+            Check("30. событие 9: карта и сотрудник",
+                cardInfo != null && cardInfo.Code == "9" && cardInfo.CardNumber == "40452" &&
+                cardInfo.EmployeeName == "Иван" && cardInfo.Date == "2026-12-01" && cardInfo.Time == "10:00:00",
+                DescribeEvent(cardInfo));
+
+            const string interruptedEvent =
+                "{\"Records\":[{\"MemAddr\":11,\"Date\":\"2026-12-01\",\"Time\":\"10:05:00\",\"Code\":10}]}";
+            DeviceEvent interrupted = myJson.GetDeviceEvent(interruptedEvent);
+            Check("30a. событие 10 без карты",
+                interrupted != null && interrupted.Code == "10" &&
+                string.IsNullOrEmpty(interrupted.CardNumber),
+                DescribeEvent(interrupted));
+
+            const string measurement =
+                "{\"Records\":[{\"MemAddr\":12,\"Date\":\"2026-12-01\",\"Time\":\"10:10:00\",\"Code\":4,\"Result\":0.0}]}";
+            DeviceEvent measurementEvent = myJson.GetDeviceEvent(measurement);
+            Check("30b. обычный замер тоже разбирается как событие",
+                measurementEvent != null && measurementEvent.Code == "4", DescribeEvent(measurementEvent));
+
+            Check("30c. не-JSON не даёт событие", myJson.GetDeviceEvent("Message :oops") == null);
+
+            // Проверка регрессии P1: карта ищется в employees каталога данных.
+            const string measurementWithCard =
+                "{\"Records\":[{\"MemAddr\":13,\"Date\":\"2026-12-01\",\"Time\":\"10:15:00\"," +
+                "\"Code\":5,\"Result\":1.1,\"WiegandLSB\":40452}]}";
+            string[] rows = myJson.GetArrayResult(measurementWithCard, out bool aboveThreshold);
+            Check("30d. код 5: карта находится по хвосту hex",
+                aboveThreshold && rows[4] == "40452" && rows[3] == "Иван",
+                string.Join("|", rows));
+
+            string[] serviceRows = myJson.GetArrayResult(cardEvent, out bool serviceAbove);
+            Check("30e. событие 9 не считается замером",
+                !serviceAbove && serviceRows[0] == null,
+                string.Join("|", serviceRows));
+
+            string[] userParam = employees.GetUserParam("40452");
+            Check("30f. GetUserParam находит карту по хвосту hex",
+                userParam != null && userParam.Length == 4 &&
+                userParam[0] == "U1" && userParam[2] == "1A0000000000000000159E04" &&
+                userParam[3] == "tpl1",
+                userParam == null ? "null" : string.Join("|", userParam));
+
+            Check("30g. GetNameCard по коду 40452",
+                employees.GetNameCard("40452") == "Иван");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    private static string DescribeEvent(DeviceEvent deviceEvent)
+    {
+        if (deviceEvent == null)
+            return "null";
+
+        return $"{deviceEvent.Code}|{deviceEvent.Date}|{deviceEvent.Time}|" +
+               $"{deviceEvent.CardNumber}|{deviceEvent.EmployeeName}|{deviceEvent.Description}";
     }
 
     private static void SettingsTests()

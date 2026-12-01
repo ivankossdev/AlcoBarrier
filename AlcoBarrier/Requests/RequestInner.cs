@@ -75,23 +75,63 @@ namespace AlcoBarrier
         /// </summary>
         async public Task<UsersParseResult> GetDictUsers(CancellationToken token)
         {
-            string MyResult;
+            // ИЗМЕНЕНО: Innerage отдаёт пользователей страницами (по умолчанию 25).
+            // Раньше читалась только первая страница, поэтому в employees попадали
+            // 25 пользователей/33 карты из 1262 пользователей. Теперь идём по
+            // NextPageUrl, пока он есть, и объединяем карты со всех страниц.
+            var allCards = new List<EmployeeCard>();
+            string url = $"http://{IpAddress}/restApi/v2/User/User?FullObject=True&PageSize=1000";
+            int page = 0;
+
             try
             {
-                token.ThrowIfCancellationRequested();
-
-                using (HttpResponseMessage response = await client.GetAsync($"http://{IpAddress}/restApi/v2/User/User?FullObject=True", token))
+                while (!string.IsNullOrEmpty(url))
                 {
-                    // ИЗМЕНЕНО (P2): не-2xx — логируем код и тело и возвращаем null,
-                    // чтобы база сотрудников не перезаписывалась.
-                    if (!response.IsSuccessStatusCode)
+                    token.ThrowIfCancellationRequested();
+                    page++;
+
+                    if (page > 50)
                     {
-                        string body = await ReadBodySnippetAsync(response);
-                        Logger.Warning($"GetDictUsers: HTTP {(int)response.StatusCode} {response.ReasonPhrase}; тело: {body}");
+                        Logger.Warning("GetDictUsers: превышено 50 страниц, синхронизация прервана");
                         return null;
                     }
 
-                    MyResult = await response.Content.ReadAsStringAsync();
+                    string responseBody;
+                    using (HttpResponseMessage response = await client.GetAsync(url, token))
+                    {
+                        // ИЗМЕНЕНО (P2): не-2xx — логируем код и тело и не перезаписываем базу.
+                        if (!response.IsSuccessStatusCode)
+                        {
+                            string body = await ReadBodySnippetAsync(response);
+                            Logger.Warning($"GetDictUsers: HTTP {(int)response.StatusCode} {response.ReasonPhrase} " +
+                                           $"(страница {page}); тело: {body}");
+                            return null;
+                        }
+
+                        responseBody = await response.Content.ReadAsStringAsync();
+                    }
+
+                    UsersParseResult pageResult = await Task.Run(
+                        () => InnerageXmlParser.ParseUserCards(responseBody), token);
+
+                    if (!pageResult.XmlParsed || !pageResult.StructureFound)
+                    {
+                        Logger.Warning($"GetDictUsers: страница {page} не разобрана: " +
+                                       $"{pageResult.Error ?? pageResult.Warning}");
+                        return null;
+                    }
+
+                    if (pageResult.UsersSeen == 0)
+                    {
+                        // Innerage отдаёт NextPageUrl даже для пустой страницы,
+                        // поэтому конец списка — именно нулевое число пользователей.
+                        break;
+                    }
+
+                    if (pageResult.Cards != null)
+                        allCards.AddRange(pageResult.Cards);
+
+                    url = InnerageXmlParser.GetNextPageUrl(responseBody);
                 }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -100,30 +140,38 @@ namespace AlcoBarrier
             }
             catch (Exception e)
             {
-                // ИЗМЕНЕНО (пункт 1): при сетевой ошибке или не-2xx ответе возвращаем null,
-                // а не строку "Message :...". Пустой/битый ответ не должен приводить
-                // к перезаписи локальной базы сотрудников пустой таблицей.
                 Logger.Warning($"GetDictUsers failed: {e.Message}");
                 return null;
             }
 
-            return await Task.Run(() => InnerageXmlParser.ParseUserCards(MyResult), token);
+            return new UsersParseResult
+            {
+                XmlParsed = true,
+                StructureFound = true,
+                Cards = allCards
+            };
         }
 
         /// <summary>
-        /// Блокирует (set = true, State=Unused) или разблокирует (set = false, State=Active) карту.
+        /// Блокирует (block = true, State=Unused) или разблокирует (block = false, State=Active) карту.
         /// Возвращает true, только если Innerage подтвердил команду (HTTP 2xx без исключения).
-        /// ИЗМЕНЕНО (пункт 2): результат возвращается вызывающему коду — от него зависит,
-        /// можно ли удалять задачу из events.
+        /// ИЗМЕНЕНО: параметры карты передаются явно — раньше был позиционный массив,
+        /// в котором индексы легко перепутать; числовой номер вынесен отдельным параметром.
         /// </summary>
-        async public Task<bool> BlockedUser(bool set, string[] UserData, CancellationToken token)
+        async public Task<bool> BlockedUser(
+            bool block,
+            string userAddress,
+            string cardCode,
+            string cardHex,
+            string cardTemplate,
+            CancellationToken token)
         {
             string MyResult = string.Empty;
             bool completed = false;
 
-            if (UserData == null || UserData.Length < 5)
+            if (string.IsNullOrWhiteSpace(userAddress) || string.IsNullOrWhiteSpace(cardCode))
             {
-                Logger.Warning("BlockedUser: некорректные данные карты (ожидается 5+ полей)");
+                Logger.Warning("BlockedUser: некорректные данные карты (пустой адрес или код)");
                 return false;
             }
 
@@ -134,11 +182,11 @@ namespace AlcoBarrier
                 // ДОБАВЛЕНО (P0.3): XML собирается InnerageCommandBuilder,
                 // значения экранируются — данные карты больше не ломают команду.
                 string command = InnerageCommandBuilder.BuildCardStateCommand(
-                    set,
-                    UserData[3],
-                    UserData[1],
-                    UserData[2],
-                    UserData[4]);
+                    block,
+                    userAddress,
+                    cardCode,
+                    cardHex,
+                    cardTemplate);
 
                 byte[] messageToBytes = Encoding.UTF8.GetBytes(command);
 
@@ -172,9 +220,9 @@ namespace AlcoBarrier
             // ИЗМЕНЕНО (пункт 2): успех пишется как Info, сбой — как Warning.
             // Раньше любой исход логировался как Info, и неудачная блокировка была незаметна.
             if (completed)
-                Logger.Info($"BlockedUser set={set}, address={UserData[3]}: {MyResult}");
+                Logger.Info($"BlockedUser block={block}, address={userAddress}: {MyResult}");
             else
-                Logger.Warning($"BlockedUser set={set}, address={UserData[3]} не выполнено: {MyResult}");
+                Logger.Warning($"BlockedUser block={block}, address={userAddress} не выполнено: {MyResult}");
 
             return completed;
         }

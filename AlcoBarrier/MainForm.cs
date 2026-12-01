@@ -104,7 +104,7 @@ namespace AlcoBarrier
         EmloeyesDB emploeyesDB;
         EventsDB events;
         LogUsersStore logUsersStore;
-        MyJson myJson = new MyJson();
+        MyJson myJson;
         RequestInner requestInner;
         RequestAlcoReader AlcoReader;
         string SetHour = string.Empty;
@@ -124,6 +124,10 @@ namespace AlcoBarrier
 
             requestInner = new RequestInner(ParamsInner[0], ParamsInner[1], ParamsInner[2]);
             AlcoReader = new RequestAlcoReader(IpAlcoTester[0]);
+
+            // ДОБАВЛЕНО (P2.4): MyJson ищет карты в employees.db каталога данных,
+            // а не в текущем рабочем каталоге процесса.
+            myJson = new MyJson(DataDirectory.DataPath);
 
             string[] HourMin = setDb.GetSettingsTime(setDb.InnerTable);
             SetHour = HourMin[0];
@@ -313,7 +317,22 @@ namespace AlcoBarrier
                                         foreach (string[] s in pendingEvents)
                                         {
                                             if (token.IsCancellationRequested) return;
-                                            await requestInner.BlockedUser(false, s, token);
+
+                                            // ДОБАВЛЕНО: перед разблокировкой берём актуальные
+                                            // данные карты — адрес/шаблон могли измениться.
+                                            string[] freshEvent = await Task.Run(
+                                                () => emploeyesDB.GetUserParam(s[1]), token);
+
+                                            if (freshEvent == null)
+                                            {
+                                                Logger.Warning($"events: карта {s[1]} отсутствует в employees, " +
+                                                               $"разблокировка события id={s[0]} пропущена");
+                                                continue;
+                                            }
+
+                                            await requestInner.BlockedUser(false,
+                                                freshEvent[0], freshEvent[1], freshEvent[2],
+                                                freshEvent[3], token);
                                         }
                                     }
                                     else
@@ -321,6 +340,12 @@ namespace AlcoBarrier
                                         Logger.Warning($"Unknown card: {rows[4]} (logged to loguser, no block)");
                                     }
                                 }
+                            }
+                            else
+                            {
+                                // ДОБАВЛЕНО (P2.4): служебные события (9/10) не являются
+                                // замерами — только строка в логе, без БД и блокировок.
+                                LogDeviceEvent(result);
                             }
                         }
                     }
@@ -384,6 +409,40 @@ namespace AlcoBarrier
                            "замеры сохраняются, но привязать их к сотрудникам и выполнить блокировку нельзя. " +
                            "Проверьте, что блок сопряжения записывает Wiegand-коды в память событий " +
                            "(по умолчанию запись запрещена) и что считыватель подключён к Wiegand-входу.");
+        }
+
+        /// <summary>
+        /// ДОБАВЛЕНО (P2.4): служебные события устройства 9 («Информация о карте доступа»)
+        /// и 10 («Выход из измерения из-за прерванного выдоха») пишутся только в лог.
+        /// В БД и в блокировку они не попадают.
+        /// </summary>
+        private void LogDeviceEvent(string json)
+        {
+            DeviceEvent deviceEvent = myJson.GetDeviceEvent(json);
+            if (deviceEvent == null)
+                return;
+
+            if (deviceEvent.Code != "9" && deviceEvent.Code != "10")
+                return;
+
+            string description = deviceEvent.Description;
+            if (string.IsNullOrWhiteSpace(description))
+            {
+                description = deviceEvent.Code == "9"
+                    ? "информация о карте доступа"
+                    : "выход из измерения из-за прерванного выдоха";
+            }
+
+            string card;
+            if (string.IsNullOrEmpty(deviceEvent.CardNumber))
+                card = "карта не передана";
+            else if (string.IsNullOrEmpty(deviceEvent.EmployeeName))
+                card = "карта " + deviceEvent.CardNumber;
+            else
+                card = $"карта {deviceEvent.CardNumber} ({deviceEvent.EmployeeName})";
+
+            Logger.Info($"Устройство: событие {deviceEvent.Code} ({description}) " +
+                        $"{deviceEvent.Date} {deviceEvent.Time}, {card}");
         }
 
         private DateTime CreateBlockTime(string H, string M)
@@ -461,7 +520,22 @@ namespace AlcoBarrier
                     // безусловно, и при недоступном Innerage задача терялась навсегда.
                     if (!IsBlockAttemptDue(s[0], now)) continue;
 
-                    if (await requestInner.BlockedUser(true, s, _cts.Token))
+                    // ДОБАВЛЕНО: events хранит снимок карты на момент замера. Если сотрудника
+                    // или карту уже удалили/изменили в Innerage, старая команда возвращает 500
+                    // (например, Address=U7 больше не существует). Перед блокировкой
+                    // перечитываем актуальные данные по коду карты.
+                    string[] fresh = await Task.Run(() => emploeyesDB.GetUserParam(s[1]), _cts.Token);
+                    if (fresh == null)
+                    {
+                        Logger.Warning($"events: карта {s[1]} отсутствует в employees, " +
+                                       $"блокировка события id={s[0]} невозможна — запись удалена");
+                        await RunEventsAsync(() => events.DeleteString(s[0]), _cts.Token);
+                        _blockRetries.Remove(s[0]);
+                        continue;
+                    }
+
+                    if (await requestInner.BlockedUser(true,
+                            fresh[0], fresh[1], fresh[2], fresh[3], _cts.Token))
                     {
                         // ИЗМЕНЕНО (пункт 5): удаление — тоже вне UI-потока и под семафором.
                         await RunEventsAsync(() => events.DeleteString(s[0]), _cts.Token);

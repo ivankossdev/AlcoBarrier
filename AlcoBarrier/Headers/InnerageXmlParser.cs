@@ -70,6 +70,28 @@ namespace AlcoBarrier
         }
 
         /// <summary>
+        /// URL следующей страницы из ответа Innerage (PagedQueryResult/NextPageUrl).
+        /// Возвращает null, если ответ не разобран или страниц больше нет.
+        /// ДОБАВЛЕНО: ответ Innerage постраничный (по умолчанию 25 пользователей),
+        /// без перехода по NextPageUrl синхронизация видела только первую страницу.
+        /// </summary>
+        public static string GetNextPageUrl(string xml)
+        {
+            if (string.IsNullOrWhiteSpace(xml))
+                return null;
+
+            if (!TryLoad(xml, out XmlDocument document, out _))
+                return null;
+
+            XmlElement next = FindFirstElement(document, "NextPageUrl");
+            if (next == null)
+                return null;
+
+            string url = next.InnerText.Trim();
+            return url.Length == 0 ? null : url;
+        }
+
+        /// <summary>
         /// Разбирает ответ Innerage в список карт: одна запись на карту.
         /// Пользователи без карт пропускаются, значения обрезаются, комментарии
         /// и служебные узлы игнорируются.
@@ -139,6 +161,7 @@ namespace AlcoBarrier
             }
 
             result.Cards = cards;
+            result.UsersSeen = usersSeen;
 
             if (cards.Count == 0)
             {

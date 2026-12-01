@@ -139,6 +139,7 @@
     <Compile Include="DB\EmloeyesDB.cs" />
     <Compile Include="DB\EmployeeCard.cs" />
     <Compile Include="DB\SettingsDB.cs" />
+    <Compile Include="Headers\DeviceEvent.cs" />
     <Compile Include="Headers\InnerageXmlParser.cs" />
     <Compile Include="Headers\UsersParseResult.cs" />
     <EmbeddedResource Include="MainForm.resx">

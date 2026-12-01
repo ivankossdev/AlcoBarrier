@@ -55,7 +55,9 @@ namespace AlcoBarrier
                 writer.WriteEndElement(); // CardType
 
                 writer.WriteElementString("CardNumber", cardCode ?? string.Empty);
-                writer.WriteElementString("CardNumberNumeric", cardCode ?? string.Empty);
+                // ИЗМЕНЕНО: CardNumberNumeric в Innerage у карт равен 0 — отправляем 0,
+                // чтобы не подменять его hex-кодом карты.
+                writer.WriteElementString("CardNumberNumeric", "0");
                 writer.WriteElementString("IssueNumber", "0");
                 writer.WriteElementString("CardData", cardData ?? string.Empty);
                 writer.WriteStartElement("ExternalCredentials");

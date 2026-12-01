@@ -61,7 +61,16 @@ namespace AlcoBarrier
             return Result;
         }
 
-        EmloeyesDB employee = new EmloeyesDB("employees");
+        private readonly EmloeyesDB employee;
+
+        /// <summary>
+        /// ИЗМЕНЕНО (P1/P2.4): путь к employees.db передаётся явно — база лежит
+        /// в каталоге данных, а не в текущем рабочем каталоге процесса.
+        /// </summary>
+        public MyJson(string employeesDataPath)
+        {
+            employee = new EmloeyesDB("employees") { Path = employeesDataPath };
+        }
 
         /// <summary>
         /// Разбирает запись алкотестера.
@@ -99,27 +108,19 @@ namespace AlcoBarrier
                         // брался как WiegandLSB & 0xFFFF, поэтому при 32-битном коде,
                         // битах чётности (настройка Н2.19) или отсутствии карты получался
                         // «0», и все замеры выглядели как Unknown card: 0.
-                        List<string> candidates = GetCardCodeCandidates(record);
-
-                        if (candidates.Count > 0)
+                        if (TryResolveEmployee(record, out string cardNumber, out string employeeName))
                         {
-                            Message[4] = candidates[0];
+                            Message[4] = cardNumber;
+                            Message[3] = employeeName;
 
-                            foreach (string candidate in candidates)
+                            if (employeeName == null)
                             {
-                                string name = employee.GetNameCard(candidate);
-                                if (name != null)
-                                {
-                                    Message[4] = candidate;
-                                    Message[3] = name;
-                                    break;
-                                }
-                            }
-
-                            if (Message[3] == null)
-                            {
-                                Logger.Warning($"Wiegand LSB={record["WiegandLSB"]}, MSB={record["WiegandMSB"]}: " +
-                                               $"сотрудник не найден ни по одному коду ({string.Join(", ", candidates)})");
+                                // ДОБАВЛЕНО: в лог попадают все проверенные варианты и
+                                // разбор Wiegand-кода — так видно, какой хвост hex искать.
+                                List<string> candidates = GetCardCodeCandidates(record);
+                                Logger.Warning($"Wiegand LSB={record["WiegandLSB"]}, MSB={record["WiegandMSB"]}" +
+                                               $"{DescribeWiegand(record)}: сотрудник не найден; " +
+                                               $"проверены коды: {string.Join(", ", candidates)}");
                             }
                         }
                     }
@@ -138,6 +139,82 @@ namespace AlcoBarrier
             }
 
             return Message;
+        }
+
+        /// <summary>
+        /// Разбирает любую запись устройства, включая служебные события (9/10/6 и т.п.).
+        /// Возвращает null, если ответ не JSON или не содержит Records/Code.
+        /// ДОБАВЛЕНО (P2.4): события 9 («Информация о карте доступа») и 10 («Выход из
+        /// измерения из-за прерванного выдоха») не являются замерами, но могут нести
+        /// код карты — они пишутся только в лог.
+        /// </summary>
+        public DeviceEvent GetDeviceEvent(string jsonString)
+        {
+            try
+            {
+                JsonNode jsonNode = JsonNode.Parse(jsonString);
+                var records = jsonNode?["Records"]?.AsArray();
+                if (records == null || records.Count == 0)
+                    return null;
+
+                var record = records[0];
+                string code = record["Code"]?.ToString();
+                if (string.IsNullOrEmpty(code))
+                    return null;
+
+                var deviceEvent = new DeviceEvent
+                {
+                    Code = code,
+                    Date = record["Date"]?.ToString(),
+                    Time = record["Time"]?.ToString(),
+                    Description = record["DescrRU"]?.ToString()
+                };
+
+                if (TryResolveEmployee(record, out string cardNumber, out string employeeName))
+                {
+                    deviceEvent.CardNumber = cardNumber;
+                    deviceEvent.EmployeeName = employeeName;
+                }
+
+                return deviceEvent;
+            }
+            catch (Exception ex)
+            {
+                // Транспортные ошибки уже залогированы в RequestAlcoReader.
+                if (!IsTransportError(jsonString))
+                    Logger.Warning($"MyJson.GetDeviceEvent: не удалось разобрать событие устройства: {ex.Message}");
+
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Определяет код карты и сотрудника по Wiegand-полям записи.
+        /// Возвращает false, если карта в записи отсутствует.
+        /// </summary>
+        private bool TryResolveEmployee(JsonNode record, out string cardNumber, out string employeeName)
+        {
+            cardNumber = null;
+            employeeName = null;
+
+            List<string> candidates = GetCardCodeCandidates(record);
+            if (candidates.Count == 0)
+                return false;
+
+            cardNumber = candidates[0];
+
+            foreach (string candidate in candidates)
+            {
+                string name = employee.GetNameCard(candidate);
+                if (name != null)
+                {
+                    cardNumber = candidate;
+                    employeeName = name;
+                    break;
+                }
+            }
+
+            return true;
         }
 
         public string GetInfoAlcoBarrier(string jsonString)
@@ -161,6 +238,32 @@ namespace AlcoBarrier
             }
 
             return Result;
+        }
+
+        /// <summary>
+        /// Пояснение к Wiegand-коду для лога: при исключённых битах чётности
+        /// (настройка блока сопряжения [2.19] = «Да») 24-битный код состоит из
+        /// 8-битного facility и 16-битного номера карты.
+        /// </summary>
+        private static string DescribeWiegand(JsonNode record)
+        {
+            if (!TryParseWiegandCode(record["WiegandLSB"]?.ToString(), out ulong lsb))
+                return string.Empty;
+
+            ulong msb = 0;
+            TryParseWiegandCode(record["WiegandMSB"]?.ToString(), out msb);
+
+            ulong code = lsb | (msb << 32);
+            if (code == 0)
+                return string.Empty;
+
+            if (code <= 0xFFFFFF)
+                return $" (24 бита: facility={(code >> 16) & 0xFF}, card={code & 0xFFFF})";
+
+            if (code <= 0x3FFFFFF)
+                return $" (26 бит с чётностью: facility={(code >> 17) & 0xFF}, card={(code >> 1) & 0xFFFF})";
+
+            return $" (полный код {code})";
         }
 
         /// <summary>Ответ AlcoReader, сформированный при ошибке транспорта, а не JSON от устройства.</summary>

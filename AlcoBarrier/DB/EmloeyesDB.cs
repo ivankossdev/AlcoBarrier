@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using Microsoft.Data.Sqlite;
 
 namespace AlcoBarrier
@@ -11,6 +12,8 @@ namespace AlcoBarrier
         public override string CreateDB()
         {
             // ИЗМЕНЕНО (этап 3): IF NOT EXISTS позволяет вызывать метод при каждом старте без ошибок.
+            // ИЗМЕНЕНО: поле CardNumberNumeric удалено — оно не сопоставимо с кодом
+            // алкотестера. Сопоставление идёт по хвосту hex (CardData из Innerage).
             string SqlCommand = $"CREATE TABLE IF NOT EXISTS employees " +
                 $"(idkey INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, " +
                 $"name TEXT NOT NULL, " +
@@ -49,7 +52,7 @@ namespace AlcoBarrier
                     cmd.CommandText = "DROP TABLE IF EXISTS employees;";
                     cmd.ExecuteNonQuery();
 
-                    // 2. Создаем новую
+                    // 2. Создаем новую (без CardNumberNumeric)
                     cmd.CommandText = $"CREATE TABLE employees " +
                         $"(idkey INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, " +
                         $"name TEXT NOT NULL, iduser TEXT NOT NULL, code TEXT NOT NULL, " +
@@ -86,9 +89,24 @@ namespace AlcoBarrier
             });
         }
 
+        /// <summary>
+        /// Ищет сотрудника по коду, который прислал алкотестер.
+        /// ИЗМЕНЕНО: код — десятичное число (например, 40452), а в Innerage карта
+        /// хранится как CardData/hex (например, 1A0000000000000000159E04).
+        /// Сопоставление идёт по последним 4 hex-цифрам hex: 40452 = 0x9E04.
+        /// </summary>
         public string GetNameCard(string code)
         {
-            // ИЗМЕНЕНО (этап 2): после нового контракта Read (0 строк -> null)
+            string suffix = ToHexSuffix(code);
+            if (suffix != null)
+            {
+                string[] byHex = Read(
+                    "SELECT name FROM employees WHERE hex LIKE '%' || @suffix",
+                    ("@suffix", suffix));
+                if (byHex != null) return byHex[0];
+            }
+
+            // Резерв: точное совпадение с code (старые карты с десятичным кодом).
             string[] res = Read(
                 "SELECT name FROM employees WHERE code = @code",
                 ("@code", code));
@@ -96,14 +114,42 @@ namespace AlcoBarrier
             return res[0];
         }
 
+        /// <summary>
+        /// Параметры карты для блокировки: [iduser, code, hex, CardTemplate].
+        /// ИЗМЕНЕНО: поиск по хвосту hex (см. GetNameCard), CardNumberNumeric удалён.
+        /// </summary>
         public string[] GetUserParam(string code)
         {
-            // ИЗМЕНЕНО (этап 2)
+            string suffix = ToHexSuffix(code);
+            if (suffix != null)
+            {
+                string[] byHex = Read(
+                    "SELECT iduser, code, hex, CardTemplate FROM employees WHERE hex LIKE '%' || @suffix",
+                    ("@suffix", suffix));
+                if (byHex != null) return byHex;
+            }
+
             string[] res = Read(
                 "SELECT iduser, code, hex, CardTemplate FROM employees WHERE code = @code",
                 ("@code", code));
             if (res == null) return null;
             return res;
+        }
+
+        /// <summary>
+        /// Десятичный код алкотестера → hex-хвост CardData: 40452 → "9E04".
+        /// Для кодов больше 16 бит возвращается более длинный hex (4562436 → "459E04");
+        /// в списке кандидатов уже есть младшие 16 бит, поэтому совпадение находится.
+        /// </summary>
+        private static string ToHexSuffix(string code)
+        {
+            if (string.IsNullOrWhiteSpace(code))
+                return null;
+
+            if (!ulong.TryParse(code, NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong value))
+                return null;
+
+            return value.ToString("X4", CultureInfo.InvariantCulture);
         }
 
         // ИЗМЕНЕНО (пункт 7): удалён WriteRow(string[] emp) — позиционный массив

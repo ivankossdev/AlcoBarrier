@@ -24,5 +24,12 @@ namespace AlcoBarrier
 
         /// <summary>Причина, по которой XML не разобран.</summary>
         public string Error { get; set; }
+
+        /// <summary>
+        /// Сколько пользователей было в этой странице ответа.
+        /// ДОБАВЛЕНО: нужно для пагинации — Innerage отдаёт NextPageUrl даже для
+        /// пустой страницы, поэтому конец списка определяется по нулю пользователей.
+        /// </summary>
+        public int UsersSeen { get; set; }
     }
 }
