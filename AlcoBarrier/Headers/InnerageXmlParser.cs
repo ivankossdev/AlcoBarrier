@@ -178,6 +178,23 @@ namespace AlcoBarrier
                     continue;
 
                 XmlElement newCard = output.CreateElement("Card");
+
+                // ID и RowVersion сохраняют существующую карту: без них Integriti
+                // пересоздаёт её (новый ID, CreationDate, сброс LastUsed).
+                string cardId = GetChildText(card, "ID");
+                if (string.IsNullOrEmpty(cardId))
+                    cardId = card.GetAttribute("ID");
+
+                string rowVersion = GetChildText(card, "RowVersion");
+                if (!string.IsNullOrEmpty(cardId))
+                {
+                    newCard.SetAttribute("ID", cardId);
+                    AddTextElement(output, newCard, "ID", cardId);
+                }
+
+                if (!string.IsNullOrEmpty(rowVersion))
+                    AddTextElement(output, newCard, "RowVersion", rowVersion);
+
                 AddTextElement(output, newCard, "Name", GetChildText(card, "Name"));
 
                 bool isTarget = ReferenceEquals(card, target);

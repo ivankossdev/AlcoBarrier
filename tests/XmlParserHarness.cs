@@ -205,10 +205,12 @@ internal static class XmlParserHarness
     {
         const string userXml =
             "<PagedQueryResult><Rows><User PartitionID=\"0\" ID=\"U1\"><Address>U1</Address><Cards>" +
-            "<Card><Name>1A0000000000000000159E04</Name><CardData>1A0000000000000000159E04</CardData>" +
+            "<Card ID=\"card-1\"><ID>card-1</ID><RowVersion>10</RowVersion>" +
+            "<Name>1A0000000000000000159E04</Name><CardData>1A0000000000000000159E04</CardData>" +
             "<CardNumber>1A0000000000000000159E04</CardNumber><State>Active</State>" +
             "<CardType><Ref Type=\"CardTemplate\" PartitionID=\"0\" ID=\"TM60\" /></CardType></Card>" +
-            "<Card><Name>1A00000000000000004F95D1</Name><CardData>1A00000000000000004F95D1</CardData>" +
+            "<Card ID=\"card-2\"><ID>card-2</ID><RowVersion>11</RowVersion>" +
+            "<Name>1A00000000000000004F95D1</Name><CardData>1A00000000000000004F95D1</CardData>" +
             "<CardNumber>1A00000000000000004F95D1</CardNumber><State>Unused</State>" +
             "<CardType><Ref Type=\"CardTemplate\" PartitionID=\"0\" ID=\"TM60\" /></CardType></Card>" +
             "</Cards></User></Rows></PagedQueryResult>";
@@ -229,6 +231,12 @@ internal static class XmlParserHarness
         Check("1k. отсутствующая карта не обновляется",
             !BuildCardUpdate(userXml, "DEADBEEF", true, out _, out string missingError) &&
             !string.IsNullOrEmpty(missingError), missingError);
+
+        Check("1l. ID и RowVersion карты сохраняются",
+            AttributeOf(document, "//User/Cards/Card[CardData='1A0000000000000000159E04']", "ID") == "card-1" &&
+            TextOf(document, "//User/Cards/Card[CardData='1A0000000000000000159E04']/ID") == "card-1" &&
+            TextOf(document, "//User/Cards/Card[CardData='1A0000000000000000159E04']/RowVersion") == "10",
+            updated);
     }
 
     private static bool BuildCardUpdate(string xml, string card, bool block,
