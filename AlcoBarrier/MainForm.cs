@@ -331,8 +331,7 @@ namespace AlcoBarrier
                                             }
 
                                             await requestInner.BlockedUser(false,
-                                                freshEvent[0], freshEvent[1], freshEvent[2],
-                                                freshEvent[3], token);
+                                                freshEvent[0], freshEvent[2], token);
                                         }
                                     }
                                     else
@@ -535,7 +534,7 @@ namespace AlcoBarrier
                     }
 
                     if (await requestInner.BlockedUser(true,
-                            fresh[0], fresh[1], fresh[2], fresh[3], _cts.Token))
+                            fresh[0], fresh[2], _cts.Token))
                     {
                         // ИЗМЕНЕНО (пункт 5): удаление — тоже вне UI-потока и под семафором.
                         await RunEventsAsync(() => events.DeleteString(s[0]), _cts.Token);

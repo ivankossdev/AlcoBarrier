@@ -92,6 +92,149 @@ namespace AlcoBarrier
         }
 
         /// <summary>
+        /// Готовит XML для AddOrUpdate: все карты пользователя в минимальном формате,
+        /// у указанной карты меняется State. Полный XML объекта Integriti принимать
+        /// отказывается (500), а один &lt;Card&gt; заменяет весь набор карт и удаляет
+        /// остальные — поэтому отправляем все карты сразу.
+        /// Вход — ответ на GET /User/User?FullObject=True&amp;Address=… (PagedQueryResult).
+        /// </summary>
+        public static bool TryBuildCardStateUpdate(
+            string responseXml,
+            string cardData,
+            bool block,
+            out string updatedUserXml,
+            out string error)
+        {
+            updatedUserXml = null;
+            error = null;
+
+            if (string.IsNullOrWhiteSpace(responseXml))
+            {
+                error = "пустой ответ Innerage";
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(cardData))
+            {
+                error = "не задан CardData карты";
+                return false;
+            }
+
+            if (!TryLoad(responseXml, out XmlDocument document, out string loadError))
+            {
+                error = loadError;
+                return false;
+            }
+
+            XmlElement user = FindFirstElement(document, "User");
+            if (user == null)
+            {
+                error = "в ответе нет элемента User";
+                return false;
+            }
+
+            string address = GetChildText(user, "Address");
+            if (string.IsNullOrEmpty(address))
+                address = user.GetAttribute("Address");
+
+            if (string.IsNullOrEmpty(address))
+            {
+                error = "у пользователя нет Address";
+                return false;
+            }
+
+            XmlElement target = null;
+            foreach (XmlNode node in user.GetElementsByTagName("Card"))
+            {
+                if (!(node is XmlElement card))
+                    continue;
+
+                string data = GetChildText(card, "CardData");
+                string number = GetChildText(card, "CardNumber");
+
+                if (string.Equals(data, cardData, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(number, cardData, StringComparison.OrdinalIgnoreCase))
+                {
+                    target = card;
+                    break;
+                }
+            }
+
+            if (target == null)
+            {
+                error = $"карта {cardData} не найдена у пользователя";
+                return false;
+            }
+
+            var output = new XmlDocument();
+            XmlElement root = output.CreateElement("User");
+            root.SetAttribute("Address", address);
+            XmlElement cardsElement = output.CreateElement("Cards");
+            root.AppendChild(cardsElement);
+
+            foreach (XmlNode node in user.GetElementsByTagName("Card"))
+            {
+                if (!(node is XmlElement card))
+                    continue;
+
+                XmlElement newCard = output.CreateElement("Card");
+                AddTextElement(output, newCard, "Name", GetChildText(card, "Name"));
+
+                bool isTarget = ReferenceEquals(card, target);
+                AddTextElement(output, newCard, "State",
+                    isTarget ? (block ? "Unused" : "Active") : GetChildText(card, "State"));
+
+                XmlElement cardType = output.CreateElement("CardType");
+                XmlElement cardRef = output.CreateElement("Ref");
+                cardRef.SetAttribute("Type", "CardTemplate");
+
+                XmlElement sourceRef = FindCardTypeRef(card);
+                cardRef.SetAttribute("PartitionID", sourceRef?.GetAttribute("PartitionID") ?? "0");
+                cardRef.SetAttribute("ID", sourceRef?.GetAttribute("ID") ?? string.Empty);
+                cardType.AppendChild(cardRef);
+                newCard.AppendChild(cardType);
+
+                string data = GetChildText(card, "CardData");
+                string number = GetChildText(card, "CardNumber");
+                AddTextElement(output, newCard, "CardNumber", string.IsNullOrEmpty(number) ? data : number);
+                AddTextElement(output, newCard, "CardNumberNumeric", "0");
+                AddTextElement(output, newCard, "IssueNumber", "0");
+                AddTextElement(output, newCard, "CardData", data);
+                newCard.AppendChild(output.CreateElement("ExternalCredentials"));
+                AddTextElement(output, newCard, "CloudCredentialType", "None");
+
+                cardsElement.AppendChild(newCard);
+            }
+
+            updatedUserXml = root.OuterXml;
+            return true;
+        }
+
+        private static XmlElement FindCardTypeRef(XmlElement card)
+        {
+            foreach (XmlNode child in card.ChildNodes)
+            {
+                if (!(child is XmlElement cardType) || cardType.LocalName != "CardType")
+                    continue;
+
+                foreach (XmlNode refNode in cardType.ChildNodes)
+                {
+                    if (refNode is XmlElement reference && reference.LocalName == "Ref")
+                        return reference;
+                }
+            }
+
+            return null;
+        }
+
+        private static void AddTextElement(XmlDocument document, XmlElement parent, string name, string value)
+        {
+            XmlElement element = document.CreateElement(name);
+            element.InnerText = value ?? string.Empty;
+            parent.AppendChild(element);
+        }
+
+        /// <summary>
         /// Разбирает ответ Innerage в список карт: одна запись на карту.
         /// Пользователи без карт пропускаются, значения обрезаются, комментарии
         /// и служебные узлы игнорируются.

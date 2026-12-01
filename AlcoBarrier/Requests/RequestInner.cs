@@ -154,24 +154,19 @@ namespace AlcoBarrier
 
         /// <summary>
         /// Блокирует (block = true, State=Unused) или разблокирует (block = false, State=Active) карту.
-        /// Возвращает true, только если Innerage подтвердил команду (HTTP 2xx без исключения).
-        /// ИЗМЕНЕНО: параметры карты передаются явно — раньше был позиционный массив,
-        /// в котором индексы легко перепутать; числовой номер вынесен отдельным параметром.
+        /// ИЗМЕНЕНО: перед изменением забираем полный XML пользователя по Address и меняем
+        /// состояние только нужной карты. Раньше отправлялся один &lt;Card&gt;, и Integriti
+        /// заменял им весь набор карт пользователя — остальные карты удалялись.
         /// </summary>
         async public Task<bool> BlockedUser(
             bool block,
             string userAddress,
-            string cardCode,
             string cardHex,
-            string cardTemplate,
             CancellationToken token)
         {
-            string MyResult = string.Empty;
-            bool completed = false;
-
-            if (string.IsNullOrWhiteSpace(userAddress) || string.IsNullOrWhiteSpace(cardCode))
+            if (string.IsNullOrWhiteSpace(userAddress) || string.IsNullOrWhiteSpace(cardHex))
             {
-                Logger.Warning("BlockedUser: некорректные данные карты (пустой адрес или код)");
+                Logger.Warning("BlockedUser: некорректные данные карты (пустой адрес или CardData)");
                 return false;
             }
 
@@ -179,33 +174,47 @@ namespace AlcoBarrier
             {
                 token.ThrowIfCancellationRequested();
 
-                // ДОБАВЛЕНО (P0.3): XML собирается InnerageCommandBuilder,
-                // значения экранируются — данные карты больше не ломают команду.
-                string command = InnerageCommandBuilder.BuildCardStateCommand(
-                    block,
-                    userAddress,
-                    cardCode,
-                    cardHex,
-                    cardTemplate);
+                string getUserUrl = $"http://{IpAddress}/restApi/v2/User/User?FullObject=True" +
+                                    $"&Address={Uri.EscapeDataString(userAddress)}";
 
-                byte[] messageToBytes = Encoding.UTF8.GetBytes(command);
-
-                using (var content = new ByteArrayContent(messageToBytes))
-                using (HttpResponseMessage response = await client.PostAsync($"http://{IpAddress}/restApi/v2/User/AddOrUpdate", content, token))
+                string responseBody;
+                using (HttpResponseMessage response = await client.GetAsync(getUserUrl, token))
                 {
-                    // ИЗМЕНЕНО (P2): код и тело ошибки попадают в итоговое сообщение,
-                    // которое пишется в лог как Warning.
                     if (!response.IsSuccessStatusCode)
                     {
                         string body = await ReadBodySnippetAsync(response);
-                        MyResult = $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}: {body}";
+                        Logger.Warning($"BlockedUser: GET {userAddress} — HTTP {(int)response.StatusCode} " +
+                                       $"{response.ReasonPhrase}: {body}");
+                        return false;
                     }
-                    else
+
+                    responseBody = await response.Content.ReadAsStringAsync();
+                }
+
+                if (!InnerageXmlParser.TryBuildCardStateUpdate(
+                        responseBody, cardHex, block, out string updatedUserXml, out string error))
+                {
+                    Logger.Warning($"BlockedUser block={block}, address={userAddress}: {error}");
+                    return false;
+                }
+
+                using (var content = new ByteArrayContent(Encoding.UTF8.GetBytes(updatedUserXml)))
+                using (HttpResponseMessage response = await client.PostAsync(
+                           $"http://{IpAddress}/restApi/v2/User/AddOrUpdate", content, token))
+                {
+                    string body = await response.Content.ReadAsStringAsync();
+
+                    if (!response.IsSuccessStatusCode)
                     {
-                        string responseBody = await response.Content.ReadAsStringAsync();
-                        MyResult = $"{InnerageXmlParser.GetElementText(responseBody, "CommandProgress")}";
-                        completed = true;
+                        Logger.Warning($"BlockedUser block={block}, address={userAddress} не выполнено: " +
+                                       $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}: " +
+                                       $"{RequestAlcoReader.Snippet(body)}");
+                        return false;
                     }
+
+                    string message = InnerageXmlParser.GetElementText(body, "Message");
+                    Logger.Info($"BlockedUser block={block}, address={userAddress}: {message}");
+                    return true;
                 }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -214,17 +223,9 @@ namespace AlcoBarrier
             }
             catch (Exception e)
             {
-                MyResult = $"Message :{e.Message}";
+                Logger.Warning($"BlockedUser block={block}, address={userAddress} не выполнено: {e.Message}");
+                return false;
             }
-
-            // ИЗМЕНЕНО (пункт 2): успех пишется как Info, сбой — как Warning.
-            // Раньше любой исход логировался как Info, и неудачная блокировка была незаметна.
-            if (completed)
-                Logger.Info($"BlockedUser block={block}, address={userAddress}: {MyResult}");
-            else
-                Logger.Warning($"BlockedUser block={block}, address={userAddress} не выполнено: {MyResult}");
-
-            return completed;
         }
 
         /// <summary>Читает тело ответа для диагностики (обрезанное, в одну строку).</summary>

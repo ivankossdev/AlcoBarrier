@@ -19,6 +19,7 @@ internal static class XmlParserHarness
     private static MethodInfo _parseCards;
     private static MethodInfo _elementText;
     private static MethodInfo _getNextPageUrl;
+    private static MethodInfo _buildCardUpdate;
     private static MethodInfo _buildCommand;
 
     private static int Main()
@@ -32,11 +33,13 @@ internal static class XmlParserHarness
         _parseCards = parser.GetMethod("ParseUserCards", flags);
         _elementText = parser.GetMethod("GetElementText", flags);
         _getNextPageUrl = parser.GetMethod("GetNextPageUrl", flags);
+        _buildCardUpdate = parser.GetMethod("TryBuildCardStateUpdate", flags);
 
         Type commandBuilder = assembly.GetType("AlcoBarrier.InnerageCommandBuilder", true);
         _buildCommand = commandBuilder.GetMethod("BuildCardStateCommand", flags);
 
-        if (_parseCards == null || _elementText == null || _getNextPageUrl == null || _buildCommand == null)
+        if (_parseCards == null || _elementText == null || _getNextPageUrl == null ||
+            _buildCardUpdate == null || _buildCommand == null)
         {
             Console.WriteLine("Не найдены методы InnerageXmlParser/InnerageCommandBuilder — харнесс не соответствует сборке.");
             return 99;
@@ -44,6 +47,7 @@ internal static class XmlParserHarness
 
         CardsTests();
         PaginationTests();
+        CardUpdateTests();
         ElementTextTests();
         CommandBuilderTests();
         MeasurementTests();
@@ -195,6 +199,46 @@ internal static class XmlParserHarness
     private static string NextPageUrl(string xml)
     {
         return (string)_getNextPageUrl.Invoke(null, new object[] { xml });
+    }
+
+    private static void CardUpdateTests()
+    {
+        const string userXml =
+            "<PagedQueryResult><Rows><User PartitionID=\"0\" ID=\"U1\"><Address>U1</Address><Cards>" +
+            "<Card><Name>1A0000000000000000159E04</Name><CardData>1A0000000000000000159E04</CardData>" +
+            "<CardNumber>1A0000000000000000159E04</CardNumber><State>Active</State>" +
+            "<CardType><Ref Type=\"CardTemplate\" PartitionID=\"0\" ID=\"TM60\" /></CardType></Card>" +
+            "<Card><Name>1A00000000000000004F95D1</Name><CardData>1A00000000000000004F95D1</CardData>" +
+            "<CardNumber>1A00000000000000004F95D1</CardNumber><State>Unused</State>" +
+            "<CardType><Ref Type=\"CardTemplate\" PartitionID=\"0\" ID=\"TM60\" /></CardType></Card>" +
+            "</Cards></User></Rows></PagedQueryResult>";
+
+        bool ok = BuildCardUpdate(userXml, "1A0000000000000000159E04", true,
+            out string updated, out string error);
+        Check("1g. обновление собирает все карты пользователя", ok, error);
+
+        XmlDocument document = Load(updated);
+        Check("1h. обе карты сохранены", document.SelectNodes("//User/Cards/Card").Count == 2, updated);
+        Check("1i. состояние целевой карты изменено",
+            TextOf(document, "//User/Cards/Card[CardData='1A0000000000000000159E04']/State") == "Unused",
+            updated);
+        Check("1j. вторая карта и её шаблон сохранены",
+            TextOf(document, "//User/Cards/Card[CardData='1A00000000000000004F95D1']/State") == "Unused" &&
+            AttributeOf(document, "//User/Cards/Card[CardData='1A00000000000000004F95D1']/CardType/Ref", "ID") == "TM60",
+            updated);
+        Check("1k. отсутствующая карта не обновляется",
+            !BuildCardUpdate(userXml, "DEADBEEF", true, out _, out string missingError) &&
+            !string.IsNullOrEmpty(missingError), missingError);
+    }
+
+    private static bool BuildCardUpdate(string xml, string card, bool block,
+        out string updated, out string error)
+    {
+        object[] args = { xml, card, block, null, null };
+        bool ok = (bool)_buildCardUpdate.Invoke(null, args);
+        updated = (string)args[3];
+        error = (string)args[4];
+        return ok;
     }
 
     private static void ElementTextTests()
