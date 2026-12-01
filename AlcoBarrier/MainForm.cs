@@ -41,39 +41,53 @@ namespace AlcoBarrier
         private readonly System.Windows.Forms.Timer _syncTimer = new System.Windows.Forms.Timer();
         private int _syncBusy;
         private int _syncMinutes;
+        private int _gridRowsLimit = SettingsDB.DefaultGridRowsLimit;
+        private SettingsDB _settingsDb;
+        private NotifyIcon _notifyIcon;
+        private bool _exitRequested;
 
         public MainForm()
         {
             InitializeComponent();
 
-            EnsureDatabases();
-            EnsureSettings();
+            // ИЗМЕНЕНО (P1): данные и логи живут в постоянном каталоге
+            // (%ProgramData%\AlcoBarrier), а не в текущем рабочем каталоге процесса.
+            DataDirectory.Initialize();
+            Logger.Initialize(Path.Combine(DataDirectory.RootPath, "logs"));
+
+            InitializeData();
 
             this.FormClosing += MainForm_FormClosing;
 
             InitClass();
 
+            InitializeTray();
+
+            _syncTimer.Tick += SyncTimer_Tick;
+
             _ = InitializeAsync(_cts.Token);
         }
 
-        private void EnsureDatabases()
+        /// <summary>
+        /// P1: settings.db всегда лежит в корневом каталоге (из него читается DataPath),
+        /// остальные базы — в каталоге данных.
+        /// </summary>
+        private void InitializeData()
         {
-            // ИЗМЕНЕНО (этап 3): методы CreateDB теперь используют CREATE TABLE IF NOT EXISTS.
-            // Мы можем вызывать их безусловно при каждом старте. Это также гарантирует,
-            // что новые индексы будут созданы в уже существующих базах данных.
-            new EmloeyesDB("employees").CreateDB();
-            new EventsDB("events").CreateDB();
-            new SettingsDB("settings").CreateDB();
-            new LogUsersDB("loguser").CreateDB();
+            _settingsDb = new SettingsDB("settings") { Path = DataDirectory.SettingsPath };
+            _settingsDb.CreateDB();
+            EnsureSettings(_settingsDb);
+
+            DataDirectory.SetDataPath(_settingsDb.GetDataPath());
+            Logger.Initialize(DataDirectory.LogsPath);
+
+            new EmloeyesDB("employees") { Path = DataDirectory.DataPath }.CreateDB();
+            new EventsDB("events") { Path = DataDirectory.DataPath }.CreateDB();
+            // loguser теперь месячный: активную базу создаёт LogUsersStore в InitClass.
         }
 
-        private void EnsureSettings()
+        private void EnsureSettings(SettingsDB setDb)
         {
-            SettingsDB setDb = new SettingsDB("settings")
-            {
-                Path = Directory.GetCurrentDirectory()
-            };
-
             if (setDb.GetCountId(setDb.InnerTable) == 0)
             {
                 setDb.WriteSettingsInner(setDb.InnerTable, "127.0.0.1", "", "", "0", "5");
@@ -89,7 +103,7 @@ namespace AlcoBarrier
 
         EmloeyesDB emploeyesDB;
         EventsDB events;
-        LogUsersDB logUsersDB;
+        LogUsersStore logUsersStore;
         MyJson myJson = new MyJson();
         RequestInner requestInner;
         RequestAlcoReader AlcoReader;
@@ -98,24 +112,30 @@ namespace AlcoBarrier
 
         private void InitClass()
         {
-            SettingsDB setDb = new SettingsDB("settings")
-            {
-                Path = Directory.GetCurrentDirectory()
-            };
+            SettingsDB setDb = _settingsDb;
 
             string[] ParamsInner = setDb.GetSettingString(setDb.InnerTable);
             string[] IpAlcoTester = setDb.GetSettingString(setDb.AlcoTable);
-            emploeyesDB = new EmloeyesDB("employees");
-            events = new EventsDB("events");
-            logUsersDB = new LogUsersDB("loguser");
+
+            // ИЗМЕНЕНО (P1): все рабочие базы — в каталоге данных.
+            emploeyesDB = new EmloeyesDB("employees") { Path = DataDirectory.DataPath };
+            events = new EventsDB("events") { Path = DataDirectory.DataPath };
+            logUsersStore = new LogUsersStore(DataDirectory.DataPath);
+
             requestInner = new RequestInner(ParamsInner[0], ParamsInner[1], ParamsInner[2]);
             AlcoReader = new RequestAlcoReader(IpAlcoTester[0]);
+
             string[] HourMin = setDb.GetSettingsTime(setDb.InnerTable);
             SetHour = HourMin[0];
             SetMinute = HourMin[1];
 
             // ИЗМЕНЕНО (P0.5): интервал периодической синхронизации.
             _syncMinutes = setDb.GetSyncMinutes();
+            // ИЗМЕНЕНО (P1): сколько последних замеров держать в таблице.
+            _gridRowsLimit = setDb.GetGridRowsLimit();
+
+            // ИЗМЕНЕНО (P1): автозапуск при входе в систему.
+            Autostart.Apply(setDb.GetAutostart());
         }
 
         private async Task InitializeAsync(CancellationToken token)
@@ -134,8 +154,8 @@ namespace AlcoBarrier
 
             if (token.IsCancellationRequested) return;
 
-            if (!Check_Databases("employees", "events", "settings", "loguser"))
-                return;
+            // ИЗМЕНЕНО (P1): проверка Check_Databases удалена — базы только что созданы
+            // в InitializeData, повторная проверка всегда возвращала true.
 
             try
             {
@@ -166,6 +186,7 @@ namespace AlcoBarrier
         {
             if (minutes <= 0)
             {
+                _syncTimer.Stop();
                 Logger.Info("SychroInnerDB: периодическая синхронизация отключена (SyncMinutes <= 0)");
                 return;
             }
@@ -174,7 +195,6 @@ namespace AlcoBarrier
             int intervalMinutes = Math.Min(minutes, maxMinutes);
 
             _syncTimer.Interval = intervalMinutes * 60 * 1000;
-            _syncTimer.Tick += SyncTimer_Tick;
             _syncTimer.Start();
 
             Logger.Info($"SychroInnerDB: периодическая синхронизация каждые {intervalMinutes} мин");
@@ -246,12 +266,20 @@ namespace AlcoBarrier
 
                             // ИЗМЕНЕНО (пункт 5): разбор ответа и поиск карты в employees —
                             // это синхронные обращения к SQLite, выносим их с UI-потока.
-                            string[] rows = await Task.Run(() => myJson.GetArrayResult(result), token);
+                            // ИЗМЕНЕНО (P1): aboveThreshold == true только для кода 5 —
+                            // блокировка создаётся только для результата выше порога.
+                            bool aboveThreshold = false;
+                            string[] rows = await Task.Run(() =>
+                            {
+                                string[] parsed = myJson.GetArrayResult(result, out bool above);
+                                aboveThreshold = above;
+                                return parsed;
+                            }, token);
 
                             if (rows[0] != null && rows[1] != null && rows[2] != null)
                             {
                                 AddRowToGrid(rows);
-                                await Task.Run(() => logUsersDB.WriteRow(rows), token);
+                                await Task.Run(() => logUsersStore.WriteRow(rows), token);
 
                                 // ИЗМЕНЕНО (пункт 4): «карта не передана» и «карта неизвестна» —
                                 // разные ситуации. Раньше отсутствие Wiegand-кода превращалось
@@ -260,7 +288,7 @@ namespace AlcoBarrier
                                 {
                                     LogCardNotReported();
                                 }
-                                else
+                                else if (aboveThreshold)
                                 {
                                     string[] data = await Task.Run(() => emploeyesDB.GetUserParam(rows[4]), token);
                                     if (data != null)
@@ -317,9 +345,24 @@ namespace AlcoBarrier
         private void AddRowToGrid(string[] rows)
         {
             if (InvokeRequired)
-                Invoke(new Action(() => dataGridView1.Rows.Add(rows)));
-            else
-                dataGridView1.Rows.Add(rows);
+            {
+                Invoke(new Action(() => AddRowToGrid(rows)));
+                return;
+            }
+
+            dataGridView1.Rows.Add(rows);
+            TrimGridRows();
+        }
+
+        /// <summary>
+        /// ИЗМЕНЕНО (P1): в таблице окна держим только последние GridRowsLimit замеров
+        /// (настройка в settings.db, по умолчанию 30). Данные в loguser не удаляются.
+        /// </summary>
+        private void TrimGridRows()
+        {
+            int limit = _gridRowsLimit > 0 ? _gridRowsLimit : SettingsDB.DefaultGridRowsLimit;
+            while (dataGridView1.Rows.Count > limit)
+                dataGridView1.Rows.RemoveAt(0);
         }
 
         // ИЗМЕНЕНО (пункт 4): устройство по умолчанию не записывает Wiegand-коды
@@ -393,7 +436,17 @@ namespace AlcoBarrier
 
                     aliveIds.Add(s[0]);
 
-                    DateTime blockTime = DateTime.Parse(s[6], CultureInfo.InvariantCulture);
+                    // ИЗМЕНЕНО (P1): битая blockdate больше не обрывает весь проход таймера.
+                    // Такая запись нерабочая: фиксируем в логе и удаляем, остальные события
+                    // продолжают обрабатываться.
+                    if (!DateTime.TryParse(s[6], CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime blockTime))
+                    {
+                        Logger.Error($"events: некорректная blockdate '{s[6]}' у события id={s[0]}, запись удалена");
+                        await RunEventsAsync(() => events.DeleteString(s[0]), _cts.Token);
+                        _blockRetries.Remove(s[0]);
+                        continue;
+                    }
+
                     if (blockTime >= now) continue;
 
                     // ИЗМЕНЕНО (пункт 2): запись из events удаляется только после того,
@@ -475,19 +528,6 @@ namespace AlcoBarrier
                 _blockRetries.Remove(id);
         }
 
-        private bool Check_Databases(params string[] databases)
-        {
-            foreach (string database in databases)
-            {
-                string db = Directory.GetCurrentDirectory() + $"\\{database}.db";
-                if (!File.Exists(db))
-                {
-                    return false;
-                }
-            }
-            return true;
-        }
-
         private async Task SychroInnerDBAsync(CancellationToken token)
         {
             // ИЗМЕНЕНО (P0.5): синхронизация вызывается и из инициализации, и из таймера —
@@ -547,10 +587,125 @@ namespace AlcoBarrier
             }
         }
 
+        // ---------- P1: трей, настройки, выход ----------
+
+        private void InitializeTray()
+        {
+            var menu = new ContextMenuStrip();
+            menu.Items.Add("Открыть", null, (s, e) => ShowFromTray());
+            menu.Items.Add("Настройки...", null, (s, e) => OpenSettings());
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Выход", null, (s, e) => ExitApplication());
+
+            _notifyIcon = new NotifyIcon
+            {
+                Icon = Icon ?? SystemIcons.Application,
+                Text = "AlcoBarrier — контроль трезвости",
+                Visible = true,
+                ContextMenuStrip = menu
+            };
+            _notifyIcon.DoubleClick += (s, e) => ShowFromTray();
+
+            Resize += (s, e) =>
+            {
+                if (WindowState == FormWindowState.Minimized)
+                    HideToTray();
+            };
+        }
+
+        private void ShowFromTray()
+        {
+            Show();
+            WindowState = FormWindowState.Normal;
+            Activate();
+        }
+
+        private void HideToTray()
+        {
+            Hide();
+            if (_notifyIcon != null)
+                _notifyIcon.ShowBalloonTip(3000, "AlcoBarrier",
+                    "Свёрнуто в трей, контроль продолжается.", ToolTipIcon.Info);
+        }
+
+        private void ExitApplication()
+        {
+            _exitRequested = true;
+            Close();
+        }
+
+        private void OpenSettings()
+        {
+            using (var form = new SettingsForm(_settingsDb))
+            {
+                if (form.ShowDialog(this) != DialogResult.OK)
+                    return;
+
+                ReloadRuntimeSettings();
+            }
+        }
+
+        /// <summary>
+        /// Перечитывает настройки после диалога: время блокировки, интервал синхронизации,
+        /// лимит строк и автозапуск применяются сразу; смена каталога данных — после перезапуска.
+        /// </summary>
+        private void ReloadRuntimeSettings()
+        {
+            string[] hourMin = _settingsDb.GetSettingsTime(_settingsDb.InnerTable);
+            SetHour = hourMin[0];
+            SetMinute = hourMin[1];
+
+            _gridRowsLimit = _settingsDb.GetGridRowsLimit();
+            Autostart.Apply(_settingsDb.GetAutostart());
+
+            _syncMinutes = _settingsDb.GetSyncMinutes();
+            _syncTimer.Stop();
+            StartSyncTimer(_syncMinutes);
+
+            string configuredPath = _settingsDb.GetDataPath();
+            string effectivePath = string.IsNullOrWhiteSpace(configuredPath)
+                ? DataDirectory.RootPath
+                : Path.GetFullPath(configuredPath);
+
+            if (!string.Equals(effectivePath, DataDirectory.DataPath, StringComparison.OrdinalIgnoreCase))
+            {
+                MessageBox.Show(this,
+                    "Каталог данных изменён. Он будет использован после перезапуска приложения:\n" + effectivePath,
+                    "AlcoBarrier", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+
+            Logger.Info($"Настройки применены: block={SetHour}ч {SetMinute}мин, sync={_syncMinutes}мин, " +
+                        $"grid={_gridRowsLimit} строк");
+        }
+
         private void MainForm_FormClosing(object sender, FormClosingEventArgs e)
         {
+            Logger.Info($"FormClosing: reason={e.CloseReason}, exitRequested={_exitRequested}");
+
+            // ИЗМЕНЕНО (P1): закрытие окна сворачивает приложение в трей, а не выключает
+            // контроль. Выход — только через меню трея. Завершение работы Windows и
+            // Application.Exit() пропускаем, иначе система не сможет закрыть приложение.
+            bool canHide = !_exitRequested &&
+                           e.CloseReason != CloseReason.WindowsShutDown &&
+                           e.CloseReason != CloseReason.ApplicationExitCall &&
+                           e.CloseReason != CloseReason.TaskManagerClosing;
+
+            if (canHide)
+            {
+                e.Cancel = true;
+                HideToTray();
+                return;
+            }
+
             _syncTimer.Stop();
             _syncTimer.Dispose();
+
+            if (_notifyIcon != null)
+            {
+                _notifyIcon.Visible = false;
+                _notifyIcon.Dispose();
+                _notifyIcon = null;
+            }
 
             _cts.Cancel();
 

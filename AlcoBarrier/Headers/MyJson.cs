@@ -53,8 +53,15 @@ namespace AlcoBarrier
         }
 
         EmloeyesDB employee = new EmloeyesDB("employees");
-        public string[] GetArrayResult(string jsonString)
+
+        /// <summary>
+        /// Разбирает запись алкотестера.
+        /// ИЗМЕНЕНО (P1): aboveThreshold = true только для кода 5 («результат выше порога»);
+        /// блокировка карты выполняется только для таких замеров, код 4 — просто в журнал.
+        /// </summary>
+        public string[] GetArrayResult(string jsonString, out bool aboveThreshold)
         {
+            aboveThreshold = false;
             string[] Message = new string[5];
 
             JsonNode jsonNode;
@@ -73,6 +80,7 @@ namespace AlcoBarrier
                     string Code = record["Code"]?.ToString();
                     if (Code == "4" || Code == "5")
                     {
+                        aboveThreshold = Code == "5";
                         Message[0] = record["Date"]?.ToString();
                         Message[1] = record["Time"]?.ToString();
                         Message[2] = $"{record["Result"]} мг/л";

@@ -63,7 +63,17 @@ $csc = Find-RoslynCsc
 $work = Join-Path $env:TEMP 'alcobarrier-xml-harness'
 Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $work | Out-Null
-Copy-Item $exe (Join-Path $work 'AlcoBarrier.exe') -Force
+
+# Копируем весь bin\Debug: харнесс проверяет не только XML, но и MyJson/SettingsDB,
+# которым нужны System.Text.Json, SQLite и нативные runtimes.
+$bin = Split-Path $exe -Parent
+Get-ChildItem $bin -Recurse -File | ForEach-Object {
+    $destination = Join-Path $work ($_.FullName.Substring($bin.Length + 1))
+    New-Item -ItemType Directory -Force -Path (Split-Path $destination) | Out-Null
+    [System.IO.File]::WriteAllBytes($destination, [System.IO.File]::ReadAllBytes($_.FullName))
+}
+
+Copy-Item (Join-Path $root 'AlcoBarrier\App.config') (Join-Path $work 'XmlParserHarness.exe.config') -Force
 
 $harnessExe = Join-Path $work 'XmlParserHarness.exe'
 Write-Host "Compile harness: $harnessExe"

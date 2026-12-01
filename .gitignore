@@ -3,3 +3,6 @@
 # Build artifacts
 bin/
 obj/
+
+# NuGet restore по каталогу решения; сборка использует AlcoBarrier\packages
+/packages/

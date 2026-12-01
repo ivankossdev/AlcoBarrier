@@ -1,4 +1,6 @@
 using System;
+using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text;
@@ -40,6 +42,9 @@ internal static class XmlParserHarness
         CardsTests();
         ElementTextTests();
         CommandBuilderTests();
+        MeasurementTests();
+        SettingsTests();
+        LogRotationTests();
 
         Console.WriteLine();
         if (_failed == 0)
@@ -228,6 +233,125 @@ internal static class XmlParserHarness
             IsRejectedCommand(true, "a", "b\u0001c", "d", "t"));
     }
 
+    private static void MeasurementTests()
+    {
+        var myJson = new MyJson();
+
+        const string code4 =
+            "{\"Records\":[{\"MemAddr\":1,\"Date\":\"2026-01-01\",\"Time\":\"10:00:00\"," +
+            "\"Code\":4,\"Result\":0.00,\"WiegandLSB\":0}]}";
+        string[] rows4 = myJson.GetArrayResult(code4, out bool above4);
+        Check("23. код 4: замер разобран, aboveThreshold=false",
+            !above4 && rows4[0] == "2026-01-01" && rows4[1] == "10:00:00" && rows4[2] != null,
+            string.Join("|", rows4));
+
+        const string code5 =
+            "{\"Records\":[{\"MemAddr\":2,\"Date\":\"2026-01-01\",\"Time\":\"11:00:00\"," +
+            "\"Code\":5,\"Result\":1.10,\"WiegandLSB\":0}]}";
+        string[] rows5 = myJson.GetArrayResult(code5, out bool above5);
+        Check("24. код 5: aboveThreshold=true",
+            above5 && rows5[0] == "2026-01-01" && rows5[2] != null, string.Join("|", rows5));
+
+        const string code6 = "{\"Records\":[{\"MemAddr\":3,\"Code\":6}]}";
+        string[] rows6 = myJson.GetArrayResult(code6, out bool above6);
+        Check("25. код 6 не считается замером", !above6 && rows6[0] == null);
+    }
+
+    private static void SettingsTests()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "alcobarrier-settings-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+
+        try
+        {
+            var raw = new RawDb("settings") { Path = dir };
+            raw.Exec("CREATE TABLE setInner (id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, IpInnerage TEXT NOT NULL, " +
+                     "authorization TEXT NOT NULL, key TEXT NOT NULL, BlockHour TEXT NOT NULL, BlockMinute TEXT NOT NULL);");
+            raw.Exec("INSERT INTO setInner (IpInnerage, authorization, key, BlockHour, BlockMinute) " +
+                     "VALUES ('127.0.0.1', '', '', '0', '5');");
+            raw.Exec("CREATE TABLE setAlco (id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, IpAddress TEXT NOT NULL);");
+            raw.Exec("INSERT INTO setAlco (IpAddress) VALUES ('127.0.0.1');");
+
+            var settings = new SettingsDB("settings") { Path = dir };
+            settings.CreateDB();
+
+            Check("26. миграция старой базы: SyncMinutes=60", settings.GetSyncMinutes() == 60);
+            Check("26a. миграция: GridRowsLimit=30", settings.GetGridRowsLimit() == 30);
+            Check("26b. миграция: DataPath пуст", settings.GetDataPath() == string.Empty);
+            Check("26c. миграция: Autostart включён", settings.GetAutostart());
+
+            settings.ReWriteSettingsInner(settings.InnerTable, "10.0.0.1", "auth", "key", "1", "30",
+                "5", dir, "25", "0");
+            settings.ReWriteSettingsAlco(settings.AlcoTable, "10.0.0.2");
+
+            Check("27. настройки сохраняются и читаются",
+                settings.GetSyncMinutes() == 5 &&
+                settings.GetGridRowsLimit() == 25 &&
+                settings.GetDataPath() == dir &&
+                !settings.GetAutostart());
+
+            string[] inner = settings.GetSettingString(settings.InnerTable);
+            Check("27a. IP и ключи сохраняются",
+                inner != null && inner[0] == "10.0.0.1" && inner[1] == "auth" && inner[2] == "key");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    private static void LogRotationTests()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "alcobarrier-loguser-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+
+        string currentMonth = DateTime.Now.ToString("yyyy-MM", CultureInfo.InvariantCulture);
+        string previousMonth = DateTime.Now.AddMonths(-1).ToString("yyyy-MM", CultureInfo.InvariantCulture);
+
+        try
+        {
+            var legacy = new LogUsersDB("loguser") { Path = dir };
+            legacy.CreateDB();
+            legacy.WriteRow(new[] { previousMonth + "-05", "10:00:00", "0.10 мг/л", "Иван", "1111" });
+            legacy.WriteRow(new[] { currentMonth + "-01", "11:00:00", "0.20 мг/л", "Пётр", "2222" });
+
+            Type storeType = typeof(LogUsersDB).Assembly.GetType("AlcoBarrier.LogUsersStore", true);
+            object store = Activator.CreateInstance(storeType, new object[] { dir });
+            MethodInfo write = storeType.GetMethod("WriteRow", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+
+            Check("28. старая loguser.db разложена по месяцам",
+                !File.Exists(Path.Combine(dir, "loguser.db")),
+                "loguser.db остался");
+
+            var previousDb = new LogUsersDB("loguser-" + previousMonth) { Path = dir };
+            var currentDb = new LogUsersDB("loguser-" + currentMonth) { Path = dir };
+
+            Check("28a. созданы месячные файлы",
+                File.Exists(Path.Combine(dir, "loguser-" + previousMonth + ".db")) &&
+                File.Exists(Path.Combine(dir, "loguser-" + currentMonth + ".db")));
+
+            Check("28b. записи разложены по своим месяцам",
+                previousDb.CountRows() == 1 && currentDb.CountRows() == 1,
+                $"previous={previousDb.CountRows()}, current={currentDb.CountRows()}");
+
+            write.Invoke(store, new object[]
+            {
+                new[] { currentMonth + "-02", "12:00:00", "0.00 мг/л", "Пётр", "2222" }
+            });
+
+            Check("28c. новый замер пишется в текущий месяц",
+                currentDb.CountRows() == 2 && previousDb.CountRows() == 1,
+                $"previous={previousDb.CountRows()}, current={currentDb.CountRows()}");
+
+            Check("28d. резервная копия старой базы сохранена",
+                Directory.GetFiles(dir, "loguser-migrated-*.db").Length == 1);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
     private static string BuildCommand(bool block, string address, string code, string data, string template)
     {
         return (string)_buildCommand.Invoke(null, new object[] { block, address, code, data, template });
@@ -308,5 +432,15 @@ internal static class XmlParserHarness
 
         return $"XmlParsed={result.XmlParsed}, StructureFound={result.StructureFound}, " +
                $"cards={result.Cards.Count} [{cards}], warning={result.Warning}, error={result.Error}";
+    }
+
+    /// <summary>Минимальная обёртка над BaseSQLite для создания «старой» схемы БД.</summary>
+    private sealed class RawDb : BaseSQLite
+    {
+        public RawDb(string name) : base(name) { }
+
+        public override string CreateDB() { return string.Empty; }
+
+        public void Exec(string sql) { Write(sql); }
     }
 }

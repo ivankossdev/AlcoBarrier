@@ -1,8 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
+using System.Globalization;
 
 namespace AlcoBarrier
 {
@@ -43,6 +41,30 @@ namespace AlcoBarrier
                 ("@promille", rows[2]),
                 ("@user", rows[3]),
                 ("@cardnum", rows[4] ?? "0"));
+        }
+
+        /// <summary>
+        /// Все записи в порядке колонок WriteRow: date, time, promille, user, cardnum.
+        /// Нужно для переноса старой общей базы loguser.db в месячные файлы.
+        /// </summary>
+        public List<string[]> ExportRows()
+        {
+            return ReadListArray("SELECT date, time, promille, user, cardnum FROM loguser ORDER BY id;");
+        }
+
+        public int CountRows()
+        {
+            string[] res = Read("SELECT COUNT(*) FROM loguser;");
+            if (res == null || res[0] == null)
+                return 0;
+
+            return int.Parse(res[0], CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>Сбрасывает WAL в основной файл перед перемещением базы.</summary>
+        public void Checkpoint()
+        {
+            Write("PRAGMA wal_checkpoint(TRUNCATE);");
         }
 
         public List<string[]> ReadRows()

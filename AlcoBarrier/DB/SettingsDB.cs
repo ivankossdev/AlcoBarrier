@@ -9,6 +9,9 @@ namespace AlcoBarrier
         /// <summary>Интервал периодической синхронизации по умолчанию, минуты.</summary>
         public const int DefaultSyncMinutes = 60;
 
+        /// <summary>Сколько последних замеров держать в таблице окна по умолчанию.</summary>
+        public const int DefaultGridRowsLimit = 30;
+
         public SettingsDB(string NameDataBase) : base(NameDataBase)
         {
 
@@ -21,39 +24,54 @@ namespace AlcoBarrier
         public override string CreateDB()
         {
             // ИЗМЕНЕНО (этап 3): IF NOT EXISTS.
-            // ИЗМЕНЕНО (P0.5): колонка SyncMinutes — интервал периодической синхронизации.
+            // ИЗМЕНЕНО (P0.5): SyncMinutes — интервал периодической синхронизации.
+            // ИЗМЕНЕНО (P1): DataPath — каталог данных, GridRowsLimit — строк в окне,
+            // Autostart — запуск при входе в систему.
             SqlCommand = $"CREATE TABLE IF NOT EXISTS {InnerTable} " +
                          $"(id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, IpInnerage TEXT NOT NULL, " +
                          $"authorization TEXT NOT NULL, key TEXT NOT NULL, BlockHour TEXT NOT NULL, BlockMinute TEXT NOT NULL, " +
-                         $"SyncMinutes TEXT NOT NULL DEFAULT '{DefaultSyncMinutes}');";
+                         $"SyncMinutes TEXT NOT NULL DEFAULT '{DefaultSyncMinutes}', " +
+                         $"DataPath TEXT NOT NULL DEFAULT '', " +
+                         $"GridRowsLimit TEXT NOT NULL DEFAULT '{DefaultGridRowsLimit}', " +
+                         $"Autostart TEXT NOT NULL DEFAULT '1');";
             Write(SqlCommand);
 
             SqlCommand = $"CREATE TABLE IF NOT EXISTS {AlcoTable} " +
                          $"(id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, IpAddress TEXT NOT NULL);";
             Write(SqlCommand);
 
-            // ИЗМЕНЕНО (P0.5): миграция уже существующих баз — добавляем колонку,
-            // если её ещё нет (CREATE TABLE IF NOT EXISTS её не добавит).
-            EnsureSyncMinutesColumn();
+            // Миграция уже существующих баз: CREATE TABLE IF NOT EXISTS не добавляет колонки.
+            MigrateColumns();
 
             return $"База данных {NameDataBase} создана \n";
         }
 
         /// <summary>
-        /// Добавляет колонку SyncMinutes в уже существующую таблицу setInner.
-        /// Для новых баз колонка создаётся сразу в CREATE TABLE.
+        /// Добавляет недостающие колонки в setInner у существующих баз.
         /// </summary>
-        private void EnsureSyncMinutesColumn()
+        private void MigrateColumns()
         {
             List<string[]> columns = ReadListArray($"PRAGMA table_info({InnerTable});");
+            var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string[] column in columns)
             {
-                if (column.Length > 1 && string.Equals(column[1], "SyncMinutes", StringComparison.OrdinalIgnoreCase))
-                    return;
+                if (column.Length > 1)
+                    existing.Add(column[1]);
             }
 
-            Write($"ALTER TABLE {InnerTable} ADD COLUMN SyncMinutes TEXT NOT NULL DEFAULT '{DefaultSyncMinutes}';");
-            Logger.Info($"settings.db: добавлена колонка SyncMinutes (по умолчанию {DefaultSyncMinutes} мин)");
+            AddColumnIfMissing(existing, "SyncMinutes", DefaultSyncMinutes.ToString(CultureInfo.InvariantCulture));
+            AddColumnIfMissing(existing, "DataPath", string.Empty);
+            AddColumnIfMissing(existing, "GridRowsLimit", DefaultGridRowsLimit.ToString(CultureInfo.InvariantCulture));
+            AddColumnIfMissing(existing, "Autostart", "1");
+        }
+
+        private void AddColumnIfMissing(HashSet<string> existing, string name, string defaultValue)
+        {
+            if (existing.Contains(name))
+                return;
+
+            Write($"ALTER TABLE {InnerTable} ADD COLUMN {name} TEXT NOT NULL DEFAULT '{defaultValue}';");
+            Logger.Info($"settings.db: добавлена колонка {name}");
         }
 
         private void ValidateTable(string table)
@@ -62,33 +80,61 @@ namespace AlcoBarrier
                 throw new ArgumentException($"Unknown table: {table}", nameof(table));
         }
 
-        public void WriteSettingsInner(string Table, string IpInnerage, string Auth, string Key, string BlockHour, string BlockMinute, string SyncMinutes = null)
+        public void WriteSettingsInner(
+            string Table,
+            string IpInnerage,
+            string Auth,
+            string Key,
+            string BlockHour,
+            string BlockMinute,
+            string SyncMinutes = null,
+            string DataPath = null,
+            string GridRowsLimit = null,
+            string Autostart = null)
         {
             ValidateTable(Table);
             Write(
-                $"INSERT INTO {Table} (IpInnerage, authorization, key, BlockHour, BlockMinute, SyncMinutes) " +
-                $"VALUES (@ip, @auth, @key, @hour, @minute, @sync)",
+                $"INSERT INTO {Table} (IpInnerage, authorization, key, BlockHour, BlockMinute, " +
+                $"SyncMinutes, DataPath, GridRowsLimit, Autostart) " +
+                $"VALUES (@ip, @auth, @key, @hour, @minute, @sync, @dataPath, @gridRows, @autostart)",
                 ("@ip", IpInnerage.Trim()),
                 ("@auth", Auth.Trim()),
                 ("@key", Key.Trim()),
                 ("@hour", BlockHour),
                 ("@minute", BlockMinute),
-                ("@sync", NormalizeSyncMinutes(SyncMinutes)));
+                ("@sync", NormalizeSyncMinutes(SyncMinutes)),
+                ("@dataPath", NormalizeDataPath(DataPath)),
+                ("@gridRows", NormalizeGridRowsLimit(GridRowsLimit)),
+                ("@autostart", NormalizeAutostart(Autostart)));
         }
 
-        public void ReWriteSettingsInner(string Table, string IpInnerage, string Auth, string Key, string BlockHour, string BlockMinute, string SyncMinutes = null)
+        public void ReWriteSettingsInner(
+            string Table,
+            string IpInnerage,
+            string Auth,
+            string Key,
+            string BlockHour,
+            string BlockMinute,
+            string SyncMinutes = null,
+            string DataPath = null,
+            string GridRowsLimit = null,
+            string Autostart = null)
         {
             ValidateTable(Table);
             Write(
-                $"UPDATE {Table} " +
-                $"SET IpInnerage = @ip, authorization = @auth, key = @key, BlockHour = @hour, BlockMinute = @minute, " +
-                $"SyncMinutes = @sync WHERE id = 1",
+                $"UPDATE {Table} SET IpInnerage = @ip, authorization = @auth, key = @key, " +
+                $"BlockHour = @hour, BlockMinute = @minute, SyncMinutes = @sync, " +
+                $"DataPath = @dataPath, GridRowsLimit = @gridRows, Autostart = @autostart " +
+                $"WHERE id = 1",
                 ("@ip", IpInnerage),
                 ("@auth", Auth),
                 ("@key", Key),
                 ("@hour", BlockHour),
                 ("@minute", BlockMinute),
-                ("@sync", NormalizeSyncMinutes(SyncMinutes)));
+                ("@sync", NormalizeSyncMinutes(SyncMinutes)),
+                ("@dataPath", NormalizeDataPath(DataPath)),
+                ("@gridRows", NormalizeGridRowsLimit(GridRowsLimit)),
+                ("@autostart", NormalizeAutostart(Autostart)));
         }
 
         private static string NormalizeSyncMinutes(string value)
@@ -98,6 +144,23 @@ namespace AlcoBarrier
                 : value.Trim();
         }
 
+        private static string NormalizeDataPath(string value)
+        {
+            return string.IsNullOrWhiteSpace(value) ? string.Empty : value.Trim();
+        }
+
+        private static string NormalizeGridRowsLimit(string value)
+        {
+            return string.IsNullOrWhiteSpace(value)
+                ? DefaultGridRowsLimit.ToString(CultureInfo.InvariantCulture)
+                : value.Trim();
+        }
+
+        private static string NormalizeAutostart(string value)
+        {
+            return string.IsNullOrWhiteSpace(value) ? "1" : (value.Trim() == "0" ? "0" : "1");
+        }
+
         /// <summary>
         /// Интервал периодической синхронизации из настроек, минуты.
         /// При отсутствии/некорректном значении возвращает DefaultSyncMinutes.
@@ -105,14 +168,38 @@ namespace AlcoBarrier
         /// </summary>
         public int GetSyncMinutes()
         {
-            string[] res = Read($"SELECT SyncMinutes FROM {InnerTable} LIMIT 1;");
+            return GetIntSetting("SyncMinutes", DefaultSyncMinutes);
+        }
+
+        /// <summary>Сколько последних замеров показывать в таблице окна.</summary>
+        public int GetGridRowsLimit()
+        {
+            return GetIntSetting("GridRowsLimit", DefaultGridRowsLimit);
+        }
+
+        /// <summary>Каталог данных; пустая строка — каталог по умолчанию (%ProgramData%\AlcoBarrier).</summary>
+        public string GetDataPath()
+        {
+            string[] res = Read($"SELECT DataPath FROM {InnerTable} LIMIT 1;");
+            return res == null || res[0] == null ? string.Empty : res[0];
+        }
+
+        /// <summary>Автозапуск при входе в систему (по умолчанию включён).</summary>
+        public bool GetAutostart()
+        {
+            return GetIntSetting("Autostart", 1) != 0;
+        }
+
+        private int GetIntSetting(string column, int defaultValue)
+        {
+            string[] res = Read($"SELECT {column} FROM {InnerTable} LIMIT 1;");
             if (res == null || res[0] == null)
-                return DefaultSyncMinutes;
+                return defaultValue;
 
-            if (!int.TryParse(res[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int minutes))
-                return DefaultSyncMinutes;
+            if (!int.TryParse(res[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int value))
+                return defaultValue;
 
-            return minutes;
+            return value;
         }
 
         public int GetCountId(string Table)

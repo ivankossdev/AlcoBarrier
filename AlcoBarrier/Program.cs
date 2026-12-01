@@ -1,7 +1,5 @@
 ﻿using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading.Tasks;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace AlcoBarrier
@@ -10,6 +8,24 @@ namespace AlcoBarrier
     {
         [STAThread]
         static void Main()
+        {
+            // ДОБАВЛЕНО (P1): один экземпляр приложения. Два процесса одновременно
+            // конкурировали бы за events и состояние карт в Innerage.
+            bool createdNew;
+            using (var mutex = new Mutex(true, @"Local\AlcoBarrier_SingleInstance", out createdNew))
+            {
+                if (!createdNew)
+                {
+                    MessageBox.Show("AlcoBarrier уже запущен.", "AlcoBarrier",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+
+                Run();
+            }
+        }
+
+        private static void Run()
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);

@@ -12,7 +12,22 @@ namespace AlcoBarrier
     public static class Logger
     {
         private static readonly object _lock = new object();
-        private static readonly string _logDirectory = Path.Combine(Directory.GetCurrentDirectory(), "logs");
+
+        // ИЗМЕНЕНО (P1): каталог логов задаётся при старте (DataDirectory.LogsPath),
+        // а не берётся из текущего рабочего каталога процесса.
+        private static string _logDirectory = Path.Combine(Directory.GetCurrentDirectory(), "logs");
+
+        /// <summary>Меняет каталог логов (создаётся при первой записи).</summary>
+        public static void Initialize(string directory)
+        {
+            if (string.IsNullOrWhiteSpace(directory))
+                return;
+
+            lock (_lock)
+            {
+                _logDirectory = directory;
+            }
+        }
 
         public static void Info(string message) => Write("INFO", message, null);
         public static void Warning(string message) => Write("WARN", message, null);
