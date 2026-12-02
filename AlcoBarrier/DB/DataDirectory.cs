@@ -38,6 +38,12 @@ namespace AlcoBarrier
             get { return Path.Combine(DataPath, "logs"); }
         }
 
+        /// <summary>Снимки XML перед изменениями карт в Integriti.</summary>
+        public static string BackupsPath
+        {
+            get { return Path.Combine(DataPath, "backups"); }
+        }
+
         public static void Initialize()
         {
             string configured = ConfigurationManager.AppSettings["DataRoot"];

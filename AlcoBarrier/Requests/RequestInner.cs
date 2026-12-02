@@ -198,6 +198,9 @@ namespace AlcoBarrier
                     return false;
                 }
 
+                // Аудит: сохраняем исходный XML до изменения (ошибка аудита не отменяет блокировку).
+                AuditStore.SaveUserSnapshot(userAddress, block ? "block" : "unblock", responseBody);
+
                 using (var content = new ByteArrayContent(Encoding.UTF8.GetBytes(updatedUserXml)))
                 using (HttpResponseMessage response = await client.PostAsync(
                            $"http://{IpAddress}/restApi/v2/User/AddOrUpdate", content, token))

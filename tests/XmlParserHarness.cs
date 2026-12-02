@@ -63,6 +63,7 @@ internal static class XmlParserHarness
         AlcoClockTests();
         LogUserIdempotencyTests();
         EventsIdempotencyTests();
+        AuditTests();
         SettingsTests();
         LogRetentionTests();
         LogRotationTests();
@@ -805,6 +806,40 @@ internal static class XmlParserHarness
 
             Check("49. events: повторная задача по той же карте не создаётся",
                 rows.Count == 1, $"rows={rows.Count}");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    private static void AuditTests()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "alcobarrier-audit-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+
+        try
+        {
+            const string xml = "<User><Name>Тест</Name></User>";
+            string oldFile = AuditStore.SaveUserSnapshot(
+                "U20648", "block", xml, DateTime.Now.AddDays(-40), dir);
+            string newFile = AuditStore.SaveUserSnapshot(
+                "U20648", "unblock", xml, DateTime.Now, dir);
+
+            Check("50. аудит: снимок XML создан",
+                oldFile != null && File.Exists(oldFile) && File.ReadAllText(oldFile) == xml,
+                oldFile);
+            Check("50a. аудит: имя содержит адрес и действие",
+                oldFile != null && Path.GetFileName(oldFile).Contains("U20648") &&
+                Path.GetFileName(oldFile).Contains("block"),
+                oldFile == null ? "null" : Path.GetFileName(oldFile));
+
+            File.SetLastWriteTimeUtc(oldFile, DateTime.UtcNow.AddDays(-40));
+            int removed = AuditStore.Cleanup(30, dir);
+
+            Check("50b. аудит: старый снимок удалён, свежий остался",
+                removed == 1 && !File.Exists(oldFile) && File.Exists(newFile),
+                $"removed={removed}");
         }
         finally
         {

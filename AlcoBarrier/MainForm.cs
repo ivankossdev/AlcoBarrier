@@ -195,6 +195,8 @@ namespace AlcoBarrier
                 : $"Логи: хранение {days} дн.");
 
             CleanupOldLogs(days);
+            Logger.Info($"Аудит Integriti: снимки хранятся {AuditStore.RetentionDays} дн.");
+            AuditStore.Cleanup(AuditStore.RetentionDays);
 
             _logRetentionTimer.Interval = (int)TimeSpan.FromHours(24).TotalMilliseconds;
             _logRetentionTimer.Tick += LogRetentionTimer_Tick;
@@ -206,6 +208,7 @@ namespace AlcoBarrier
             try
             {
                 CleanupOldLogs(_settingsDb.GetLogRetentionDays());
+                AuditStore.Cleanup(AuditStore.RetentionDays);
             }
             catch (Exception ex)
             {
