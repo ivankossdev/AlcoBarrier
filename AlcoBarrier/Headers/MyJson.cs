@@ -278,14 +278,16 @@ namespace AlcoBarrier
             if (code == 0)
                 return candidates;
 
-            // Wiegand-26/34 без бит чётности (Н2.19 = «Да»): номер карты — младшие 16 бит.
-            AddCandidate(candidates, (ushort)(code & 0xFFFF));
+            // Сначала полный код: если СКУД хранит полный идентификатор карты
+            // (например, 020808A5 против 014508A5), он снимает неоднозначность
+            // одинаковых младших 16 бит.
+            AddCandidate(candidates, code);
 
             // Если биты чётности остались в коде (Н2.19 = «Нет»), номер карты сдвинут на один бит.
             AddCandidate(candidates, (ushort)((code >> 1) & 0xFFFF));
 
-            // Код целиком — на случай, если в СКУД заведён полный идентификатор карты.
-            AddCandidate(candidates, code);
+            // Wiegand-26/34 без бит чётности (Н2.19 = «Да»): номер карты — младшие 16 бит.
+            AddCandidate(candidates, (ushort)(code & 0xFFFF));
 
             return candidates;
         }
