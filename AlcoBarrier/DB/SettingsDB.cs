@@ -12,6 +12,9 @@ namespace AlcoBarrier
         /// <summary>Сколько последних замеров держать в таблице окна по умолчанию.</summary>
         public const int DefaultGridRowsLimit = 30;
 
+        /// <summary>Срок хранения дневных логов по умолчанию, дни (0 — не удалять).</summary>
+        public const int DefaultLogRetentionDays = 30;
+
         public SettingsDB(string NameDataBase) : base(NameDataBase)
         {
 
@@ -34,6 +37,7 @@ namespace AlcoBarrier
                          $"DataPath TEXT NOT NULL DEFAULT '', " +
                          $"GridRowsLimit TEXT NOT NULL DEFAULT '{DefaultGridRowsLimit}', " +
                          $"Autostart TEXT NOT NULL DEFAULT '1', " +
+                         $"LogRetentionDays TEXT NOT NULL DEFAULT '{DefaultLogRetentionDays}', " +
                          $"AlcoLastRecord TEXT NOT NULL DEFAULT '');";
             Write(SqlCommand);
 
@@ -64,6 +68,7 @@ namespace AlcoBarrier
             AddColumnIfMissing(existing, "DataPath", string.Empty);
             AddColumnIfMissing(existing, "GridRowsLimit", DefaultGridRowsLimit.ToString(CultureInfo.InvariantCulture));
             AddColumnIfMissing(existing, "Autostart", "1");
+            AddColumnIfMissing(existing, "LogRetentionDays", DefaultLogRetentionDays.ToString(CultureInfo.InvariantCulture));
             AddColumnIfMissing(existing, "AlcoLastRecord", string.Empty);
         }
 
@@ -92,13 +97,14 @@ namespace AlcoBarrier
             string SyncMinutes = null,
             string DataPath = null,
             string GridRowsLimit = null,
-            string Autostart = null)
+            string Autostart = null,
+            string LogRetentionDays = null)
         {
             ValidateTable(Table);
             Write(
                 $"INSERT INTO {Table} (IpInnerage, authorization, key, BlockHour, BlockMinute, " +
-                $"SyncMinutes, DataPath, GridRowsLimit, Autostart) " +
-                $"VALUES (@ip, @auth, @key, @hour, @minute, @sync, @dataPath, @gridRows, @autostart)",
+                $"SyncMinutes, DataPath, GridRowsLimit, Autostart, LogRetentionDays) " +
+                $"VALUES (@ip, @auth, @key, @hour, @minute, @sync, @dataPath, @gridRows, @autostart, @logRetention)",
                 ("@ip", IpInnerage.Trim()),
                 ("@auth", Auth.Trim()),
                 ("@key", Key.Trim()),
@@ -107,7 +113,8 @@ namespace AlcoBarrier
                 ("@sync", NormalizeSyncMinutes(SyncMinutes)),
                 ("@dataPath", NormalizeDataPath(DataPath)),
                 ("@gridRows", NormalizeGridRowsLimit(GridRowsLimit)),
-                ("@autostart", NormalizeAutostart(Autostart)));
+                ("@autostart", NormalizeAutostart(Autostart)),
+                ("@logRetention", NormalizeLogRetentionDays(LogRetentionDays)));
         }
 
         public void ReWriteSettingsInner(
@@ -120,13 +127,15 @@ namespace AlcoBarrier
             string SyncMinutes = null,
             string DataPath = null,
             string GridRowsLimit = null,
-            string Autostart = null)
+            string Autostart = null,
+            string LogRetentionDays = null)
         {
             ValidateTable(Table);
             Write(
                 $"UPDATE {Table} SET IpInnerage = @ip, authorization = @auth, key = @key, " +
                 $"BlockHour = @hour, BlockMinute = @minute, SyncMinutes = @sync, " +
-                $"DataPath = @dataPath, GridRowsLimit = @gridRows, Autostart = @autostart " +
+                $"DataPath = @dataPath, GridRowsLimit = @gridRows, Autostart = @autostart, " +
+                $"LogRetentionDays = @logRetention " +
                 $"WHERE id = 1",
                 ("@ip", IpInnerage),
                 ("@auth", Auth),
@@ -136,7 +145,8 @@ namespace AlcoBarrier
                 ("@sync", NormalizeSyncMinutes(SyncMinutes)),
                 ("@dataPath", NormalizeDataPath(DataPath)),
                 ("@gridRows", NormalizeGridRowsLimit(GridRowsLimit)),
-                ("@autostart", NormalizeAutostart(Autostart)));
+                ("@autostart", NormalizeAutostart(Autostart)),
+                ("@logRetention", NormalizeLogRetentionDays(LogRetentionDays)));
         }
 
         private static string NormalizeSyncMinutes(string value)
@@ -161,6 +171,22 @@ namespace AlcoBarrier
         private static string NormalizeAutostart(string value)
         {
             return string.IsNullOrWhiteSpace(value) ? "1" : (value.Trim() == "0" ? "0" : "1");
+        }
+
+        private static string NormalizeLogRetentionDays(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+                return DefaultLogRetentionDays.ToString(CultureInfo.InvariantCulture);
+
+            if (!int.TryParse(value.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int days))
+                return DefaultLogRetentionDays.ToString(CultureInfo.InvariantCulture);
+
+            if (days < 0)
+                days = 0;
+            if (days > 3650)
+                days = 3650;
+
+            return days.ToString(CultureInfo.InvariantCulture);
         }
 
         /// <summary>
@@ -190,6 +216,17 @@ namespace AlcoBarrier
         public bool GetAutostart()
         {
             return GetIntSetting("Autostart", 1) != 0;
+        }
+
+        /// <summary>
+        /// Срок хранения дневных логов, дни. 0 — не удалять.
+        /// </summary>
+        public int GetLogRetentionDays()
+        {
+            int days = GetIntSetting("LogRetentionDays", DefaultLogRetentionDays);
+            if (days < 0) return 0;
+            if (days > 3650) return 3650;
+            return days;
         }
 
         /// <summary>

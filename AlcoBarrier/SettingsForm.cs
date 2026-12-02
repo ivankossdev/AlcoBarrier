@@ -23,6 +23,7 @@ namespace AlcoBarrier
         private readonly TextBox _blockMinute = new TextBox();
         private readonly TextBox _syncMinutes = new TextBox();
         private readonly TextBox _gridRows = new TextBox();
+        private readonly TextBox _logRetentionDays = new TextBox();
         private readonly TextBox _dataPath = new TextBox();
         private readonly CheckBox _autostart = new CheckBox
         {
@@ -47,7 +48,7 @@ namespace AlcoBarrier
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterParent;
             AutoScaleMode = AutoScaleMode.Font;
-            ClientSize = new Size(620, 430);
+            ClientSize = new Size(620, 460);
 
             var table = new TableLayoutPanel
             {
@@ -67,6 +68,7 @@ namespace AlcoBarrier
             AddRow(table, "Блокировка: минуты:", _blockMinute);
             AddRow(table, "Синхронизация, минуты (0 — только при старте):", _syncMinutes);
             AddRow(table, "Строк в таблице замеров:", _gridRows);
+            AddRow(table, "Хранить логи, дней (0 — не удалять):", _logRetentionDays);
             AddRow(table, "Каталог данных (пусто — по умолчанию):", _dataPath);
             AddRow(table, string.Empty, _autostart);
 
@@ -137,6 +139,7 @@ namespace AlcoBarrier
 
             _syncMinutes.Text = _settings.GetSyncMinutes().ToString(CultureInfo.InvariantCulture);
             _gridRows.Text = _settings.GetGridRowsLimit().ToString(CultureInfo.InvariantCulture);
+            _logRetentionDays.Text = _settings.GetLogRetentionDays().ToString(CultureInfo.InvariantCulture);
             _dataPath.Text = _settings.GetDataPath();
             _autostart.Checked = _settings.GetAutostart();
         }
@@ -161,6 +164,7 @@ namespace AlcoBarrier
             if (!TryReadInt(_blockMinute.Text, 0, 59, "минуты блокировки", out int blockMinute)) return;
             if (!TryReadInt(_syncMinutes.Text, 0, 1440, "интервал синхронизации", out int syncMinutes)) return;
             if (!TryReadInt(_gridRows.Text, 1, 10000, "строк в таблице", out int gridRows)) return;
+            if (!TryReadInt(_logRetentionDays.Text, 0, 3650, "хранение логов", out int logRetentionDays)) return;
 
             string dataPath = _dataPath.Text.Trim();
             if (dataPath.Length > 0)
@@ -189,7 +193,8 @@ namespace AlcoBarrier
                     syncMinutes.ToString(CultureInfo.InvariantCulture),
                     dataPath,
                     gridRows.ToString(CultureInfo.InvariantCulture),
-                    _autostart.Checked ? "1" : "0");
+                    _autostart.Checked ? "1" : "0",
+                    logRetentionDays.ToString(CultureInfo.InvariantCulture));
 
                 _settings.ReWriteSettingsAlco(_settings.AlcoTable, ipAlco);
 

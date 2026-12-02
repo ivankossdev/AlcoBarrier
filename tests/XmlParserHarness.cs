@@ -51,6 +51,7 @@ internal static class XmlParserHarness
         MeasurementTests();
         DeviceEventTests();
         SettingsTests();
+        LogRetentionTests();
         LogRotationTests();
 
         Console.WriteLine();
@@ -599,12 +600,13 @@ internal static class XmlParserHarness
             Check("26b. миграция: DataPath пуст", settings.GetDataPath() == string.Empty);
             Check("26c. миграция: Autostart включён", settings.GetAutostart());
             Check("26d. чекпоинт устройства пуст по умолчанию", settings.GetAlcoLastRecord() == string.Empty);
+            Check("26f. срок хранения логов по умолчанию 30", settings.GetLogRetentionDays() == 30);
 
             settings.SetAlcoLastRecord("16530");
             Check("26e. чекпоинт устройства сохраняется", settings.GetAlcoLastRecord() == "16530");
 
             settings.ReWriteSettingsInner(settings.InnerTable, "10.0.0.1", "auth", "key", "1", "30",
-                "5", dir, "25", "0");
+                "5", dir, "25", "0", "7");
             settings.ReWriteSettingsAlco(settings.AlcoTable, "10.0.0.2");
 
             Check("27. настройки сохраняются и читаются",
@@ -616,9 +618,43 @@ internal static class XmlParserHarness
             Check("27b. ReWrite не сбрасывает чекпоинт устройства",
                 settings.GetAlcoLastRecord() == "16530");
 
+            Check("27c. срок хранения логов сохраняется", settings.GetLogRetentionDays() == 7);
+
             string[] inner = settings.GetSettingString(settings.InnerTable);
             Check("27a. IP и ключи сохраняются",
                 inner != null && inner[0] == "10.0.0.1" && inner[1] == "auth" && inner[2] == "key");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    private static void LogRetentionTests()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "alcobarrier-logs-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+
+        try
+        {
+            string oldLog = Path.Combine(dir, "alco-" + DateTime.Today.AddDays(-31).ToString("yyyy-MM-dd") + ".log");
+            string recentLog = Path.Combine(dir, "alco-" + DateTime.Today.AddDays(-1).ToString("yyyy-MM-dd") + ".log");
+            string todayLog = Path.Combine(dir, "alco-" + DateTime.Today.ToString("yyyy-MM-dd") + ".log");
+            string otherFile = Path.Combine(dir, "other-2020-01-01.log");
+
+            File.WriteAllText(oldLog, "old");
+            File.WriteAllText(recentLog, "recent");
+            File.WriteAllText(todayLog, "today");
+            File.WriteAllText(otherFile, "other");
+
+            int deleted = Logger.CleanupOldLogs(dir, 30);
+            Check("29. лог старше 30 дней удалён", deleted == 1 && !File.Exists(oldLog), "deleted=" + deleted);
+            Check("29a. свежие логи остались", File.Exists(recentLog) && File.Exists(todayLog));
+            Check("29b. посторонние файлы не тронуты", File.Exists(otherFile));
+
+            File.WriteAllText(oldLog, "old");
+            int disabled = Logger.CleanupOldLogs(dir, 0);
+            Check("29c. 0 отключает очистку", disabled == 0 && File.Exists(oldLog));
         }
         finally
         {

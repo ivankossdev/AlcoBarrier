@@ -39,6 +39,7 @@ namespace AlcoBarrier
         // ИЗМЕНЕНО (P0.5): периодическая синхронизация сотрудников.
         // Интервал берётся из settings.db (SyncMinutes), см. SettingsDB.GetSyncMinutes.
         private readonly System.Windows.Forms.Timer _syncTimer = new System.Windows.Forms.Timer();
+        private readonly System.Windows.Forms.Timer _logRetentionTimer = new System.Windows.Forms.Timer();
         private int _syncBusy;
         private int _syncMinutes;
         private int _gridRowsLimit = SettingsDB.DefaultGridRowsLimit;
@@ -80,6 +81,7 @@ namespace AlcoBarrier
 
             DataDirectory.SetDataPath(_settingsDb.GetDataPath());
             Logger.Initialize(DataDirectory.LogsPath);
+            StartLogRetention();
 
             new EmloeyesDB("employees") { Path = DataDirectory.DataPath }.CreateDB();
             new EventsDB("events") { Path = DataDirectory.DataPath }.CreateDB();
@@ -179,6 +181,42 @@ namespace AlcoBarrier
                 StartSyncTimer(_syncMinutes);
                 StartPolling(token);
             }
+        }
+
+        private void StartLogRetention()
+        {
+            int days = _settingsDb.GetLogRetentionDays();
+            Logger.Info(days <= 0
+                ? "Логи: автоочистка отключена (LogRetentionDays=0)"
+                : $"Логи: хранение {days} дн.");
+
+            CleanupOldLogs(days);
+
+            _logRetentionTimer.Interval = (int)TimeSpan.FromHours(24).TotalMilliseconds;
+            _logRetentionTimer.Tick += LogRetentionTimer_Tick;
+            _logRetentionTimer.Start();
+        }
+
+        private void LogRetentionTimer_Tick(object sender, EventArgs e)
+        {
+            try
+            {
+                CleanupOldLogs(_settingsDb.GetLogRetentionDays());
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("LogRetention error", ex);
+            }
+        }
+
+        private static void CleanupOldLogs(int days)
+        {
+            if (days <= 0)
+                return;
+
+            int deleted = Logger.CleanupOldLogs(DataDirectory.LogsPath, days);
+            if (deleted > 0)
+                Logger.Info($"Логи: удалено {deleted} файлов старше {days} дн.");
         }
 
         /// <summary>
@@ -721,6 +759,8 @@ namespace AlcoBarrier
 
             _syncTimer.Stop();
             _syncTimer.Dispose();
+            _logRetentionTimer.Stop();
+            _logRetentionTimer.Dispose();
 
             if (_notifyIcon != null)
             {
