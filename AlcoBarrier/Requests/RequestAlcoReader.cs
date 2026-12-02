@@ -3,6 +3,7 @@ using System.Net.Http;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace AlcoBarrier
@@ -31,13 +32,19 @@ namespace AlcoBarrier
 
         async public Task<string> GetRequestCmd(string request)
         {
+            return await GetRequestCmd(request, CancellationToken.None);
+        }
+
+        async public Task<string> GetRequestCmd(string request, CancellationToken token)
+        {
             string responseBody;
             try
             {
                 byte[] messageToBytes = Encoding.UTF8.GetBytes(request);
 
                 using (var content = new ByteArrayContent(messageToBytes))
-                using (HttpResponseMessage response = await client.PostAsync($"http://{IpAddress}:443/cmd", content))
+                using (HttpResponseMessage response = await client.PostAsync(
+                           $"http://{IpAddress}:443/cmd", content, token))
                 {
                     // ИЗМЕНЕНО (P2): вместо EnsureSuccessStatusCode читаем тело ошибки —
                     // по нему видно, что именно ответило устройство.
@@ -52,6 +59,11 @@ namespace AlcoBarrier
                 }
 
                 _transportErrorLogged = false;
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                // Отмена при закрытии приложения — не транспортная ошибка.
+                throw;
             }
             catch (Exception e)
             {

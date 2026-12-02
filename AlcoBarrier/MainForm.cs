@@ -177,7 +177,7 @@ namespace AlcoBarrier
             {
                 // ИЗМЕНЕНО (P0.5): после стартовой синхронизации включаем периодическую.
                 StartSyncTimer(_syncMinutes);
-                _ = OnlineMessageAsync(token);
+                StartPolling(token);
             }
         }
 
@@ -228,149 +228,91 @@ namespace AlcoBarrier
             if (token.IsCancellationRequested) return;
             toolStripStatusLabel1.Text = result;
 
-            result = await AlcoReader.GetRequestCmd(myJson.CmdTypeHeader("getInf"));
+            result = await AlcoReader.GetRequestCmd(myJson.CmdTypeHeader("getInf"), token);
             if (token.IsCancellationRequested) return;
             toolStripStatusLabel2.Text = myJson.GetInfoAlcoBarrier(result);
         }
 
-        private async Task OnlineMessageAsync(CancellationToken token)
+        /// <summary>
+        /// Запускает опрос устройства с чекпоинтом, повторами getLog и догонкой
+        /// пропущенных записей (P2.5).
+        /// </summary>
+        private void StartPolling(CancellationToken token)
         {
-            string oldRecord = string.Empty;
-            int consecutiveFailures = 0;
+            var polling = new AlcoPollingService(
+                (request, ct) => AlcoReader.GetRequestCmd(request, ct),
+                () => _settingsDb.GetAlcoLastRecord(),
+                value => _settingsDb.SetAlcoLastRecord(value),
+                ProcessRecordAsync,
+                (ms, ct) => Task.Delay(ms, ct));
 
-            try
+            _ = polling.RunAsync(token);
+        }
+
+        /// <summary>Обработка одной записи getLog (замер или служебное событие).</summary>
+        private async Task ProcessRecordAsync(string result, CancellationToken token)
+        {
+            bool aboveThreshold = false;
+            string[] rows = await Task.Run(() =>
             {
-                while (!token.IsCancellationRequested)
+                string[] parsed = myJson.GetArrayResult(result, out bool above);
+                aboveThreshold = above;
+                return parsed;
+            }, token);
+
+            if (rows[0] != null && rows[1] != null && rows[2] != null)
+            {
+                AddRowToGrid(rows);
+                await Task.Run(() => logUsersStore.WriteRow(rows), token);
+
+                // ИЗМЕНЕНО (пункт 4): «карта не передана» и «карта неизвестна» —
+                // разные ситуации.
+                if (rows[4] == null)
                 {
-                    string result = await AlcoReader.GetRequestCmd(myJson.CmdTypeHeader("getLogInf"));
-                    if (token.IsCancellationRequested) return;
-
-                    string lastRecord = myJson.GetCountMessage(result, out string pollError);
-
-                    if (string.IsNullOrEmpty(lastRecord))
+                    LogCardNotReported();
+                }
+                else if (aboveThreshold)
+                {
+                    string[] data = await Task.Run(() => emploeyesDB.GetUserParam(rows[4]), token);
+                    if (data != null)
                     {
-                        consecutiveFailures++;
-                        if (consecutiveFailures == 1)
+                        List<string[]> pendingEvents = await RunEventsAsync(
+                            () =>
+                            {
+                                events.WriteEvent(data, CreateBlockTime(SetHour, SetMinute));
+                                return events.ReadEventList();
+                            },
+                            token);
+
+                        foreach (string[] s in pendingEvents)
                         {
-                            // ИЗМЕНЕНО (P2): различаем «нет связи» и «устройство ответило
-                            // некорректно/пусто» — раньше любой сбой выглядел как connection lost.
-                            if (result != null && result.StartsWith("Message :", StringComparison.Ordinal))
-                                Logger.Warning("AlcoReader connection lost");
-                            else if (!string.IsNullOrEmpty(pollError))
-                                Logger.Warning($"AlcoReader: некорректный ответ getLogInf ({pollError})");
-                            else
-                                Logger.Warning("AlcoReader: пустой ответ getLogInf");
+                            if (token.IsCancellationRequested) return;
+
+                            string[] freshEvent = await Task.Run(
+                                () => emploeyesDB.GetUserParam(s[1]), token);
+
+                            if (freshEvent == null)
+                            {
+                                Logger.Warning($"events: карта {s[1]} отсутствует в employees, " +
+                                               $"разблокировка события id={s[0]} пропущена");
+                                continue;
+                            }
+
+                            await requestInner.BlockedUser(false,
+                                freshEvent[0], freshEvent[2], token);
                         }
                     }
                     else
                     {
-                        if (consecutiveFailures > 0)
-                        {
-                            Logger.Info($"AlcoReader connection restored after {consecutiveFailures} failure(s)");
-                        }
-                        consecutiveFailures = 0;
-
-                        if (oldRecord != lastRecord)
-                        {
-                            oldRecord = lastRecord;
-                            result = await AlcoReader.GetRequestCmd(myJson.CreateLogMessage(lastRecord));
-
-                            // ИЗМЕНЕНО (пункт 5): разбор ответа и поиск карты в employees —
-                            // это синхронные обращения к SQLite, выносим их с UI-потока.
-                            // ИЗМЕНЕНО (P1): aboveThreshold == true только для кода 5 —
-                            // блокировка создаётся только для результата выше порога.
-                            bool aboveThreshold = false;
-                            string[] rows = await Task.Run(() =>
-                            {
-                                string[] parsed = myJson.GetArrayResult(result, out bool above);
-                                aboveThreshold = above;
-                                return parsed;
-                            }, token);
-
-                            if (rows[0] != null && rows[1] != null && rows[2] != null)
-                            {
-                                AddRowToGrid(rows);
-                                await Task.Run(() => logUsersStore.WriteRow(rows), token);
-
-                                // ИЗМЕНЕНО (пункт 4): «карта не передана» и «карта неизвестна» —
-                                // разные ситуации. Раньше отсутствие Wiegand-кода превращалось
-                                // в cardnum "0" и предупреждение «Unknown card: 0».
-                                if (rows[4] == null)
-                                {
-                                    LogCardNotReported();
-                                }
-                                else if (aboveThreshold)
-                                {
-                                    string[] data = await Task.Run(() => emploeyesDB.GetUserParam(rows[4]), token);
-                                    if (data != null)
-                                    {
-                                        // ИЗМЕНЕНО (пункт 5): запись события и чтение списка — под
-                                        // тем же семафором, что и таймер, и вне UI-потока.
-                                        List<string[]> pendingEvents = await RunEventsAsync(
-                                            () =>
-                                            {
-                                                events.WriteEvent(data, CreateBlockTime(SetHour, SetMinute));
-                                                return events.ReadEventList();
-                                            },
-                                            token);
-
-                                        foreach (string[] s in pendingEvents)
-                                        {
-                                            if (token.IsCancellationRequested) return;
-
-                                            // ДОБАВЛЕНО: перед разблокировкой берём актуальные
-                                            // данные карты — адрес/шаблон могли измениться.
-                                            string[] freshEvent = await Task.Run(
-                                                () => emploeyesDB.GetUserParam(s[1]), token);
-
-                                            if (freshEvent == null)
-                                            {
-                                                Logger.Warning($"events: карта {s[1]} отсутствует в employees, " +
-                                                               $"разблокировка события id={s[0]} пропущена");
-                                                continue;
-                                            }
-
-                                            await requestInner.BlockedUser(false,
-                                                freshEvent[0], freshEvent[2], token);
-                                        }
-                                    }
-                                    else
-                                    {
-                                        Logger.Warning($"Unknown card: {rows[4]} (logged to loguser, no block)");
-                                    }
-                                }
-                            }
-                            else
-                            {
-                                // ДОБАВЛЕНО (P2.4): служебные события (9/10) не являются
-                                // замерами — только строка в логе, без БД и блокировок.
-                                LogDeviceEvent(result);
-                            }
-                        }
+                        Logger.Warning($"Unknown card: {rows[4]} (logged to loguser, no block)");
                     }
-
-                    await Task.Delay(GetPollDelayMs(consecutiveFailures), token);
                 }
             }
-            catch (OperationCanceledException)
+            else
             {
+                // ДОБАВЛЕНО (P2.4): служебные события 9/10 — только строка в логе.
+                LogDeviceEvent(result);
             }
-            catch (ObjectDisposedException)
-            {
-            }
-            catch (Exception ex)
-            {
-                Logger.Error("OnlineMessage error", ex);
-            }
-        }
-
-        private static int GetPollDelayMs(int consecutiveFailures)
-        {
-            if (consecutiveFailures == 0) return 250;
-            if (consecutiveFailures <= 2) return 500;
-            if (consecutiveFailures <= 5) return 1000;
-            if (consecutiveFailures <= 10) return 3000;
-            return 5000;
         }
 
         private void AddRowToGrid(string[] rows)

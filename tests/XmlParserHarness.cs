@@ -5,6 +5,8 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Xml;
 using AlcoBarrier;
 
@@ -48,6 +50,7 @@ internal static class XmlParserHarness
         CardsTests();
         PaginationTests();
         CardUpdateTests();
+        AlcoPollingTests();
         ElementTextTests();
         CommandBuilderTests();
         MeasurementTests();
@@ -247,6 +250,188 @@ internal static class XmlParserHarness
         updated = (string)args[3];
         error = (string)args[4];
         return ok;
+    }
+
+    private static void AlcoPollingTests()
+    {
+        // 40. Первый запуск без чекпоинта: последняя запись не перечитывается.
+        string checkpoint = string.Empty;
+        int last = 5;
+        var processed = new List<int>();
+        AlcoPollingService service = NewPollingService(
+            () => last,
+            () => checkpoint,
+            value => checkpoint = value,
+            json => processed.Add(RecordAddress(json)),
+            addr => RecordJson(addr));
+
+        service.PollOnceAsync(CancellationToken.None).GetAwaiter().GetResult();
+        Check("40. первый запуск: чекпоинт = последняя запись", checkpoint == "5" && processed.Count == 0,
+            $"checkpoint={checkpoint}, processed={processed.Count}");
+
+        // 41. Перезапуск: чекпоинт совпадает с последней записью — getLog не вызывается.
+        processed.Clear();
+        checkpoint = "5";
+        int getLogCalls = 0;
+        service = NewPollingService(
+            () => last,
+            () => checkpoint,
+            value => checkpoint = value,
+            json => processed.Add(RecordAddress(json)),
+            addr => { getLogCalls++; return RecordJson(addr); });
+
+        service.PollOnceAsync(CancellationToken.None).GetAwaiter().GetResult();
+        Check("41. перезапуск без дублей", checkpoint == "5" && processed.Count == 0 && getLogCalls == 0,
+            $"checkpoint={checkpoint}, processed={processed.Count}, getLog={getLogCalls}");
+
+        // 42. Догонка пропущенных записей 4 и 5.
+        processed.Clear();
+        checkpoint = "3";
+        service = NewPollingService(
+            () => last,
+            () => checkpoint,
+            value => checkpoint = value,
+            json => processed.Add(RecordAddress(json)),
+            addr => RecordJson(addr));
+
+        service.PollOnceAsync(CancellationToken.None).GetAwaiter().GetResult();
+        Check("42. догонка записей 4 и 5", checkpoint == "5" && processed.Count == 2 &&
+            processed[0] == 4 && processed[1] == 5,
+            $"checkpoint={checkpoint}, processed={string.Join(",", processed)}");
+
+        // 43. getLog для 4 падает дважды, затем успех: запись обработана один раз.
+        processed.Clear();
+        checkpoint = "3";
+        int attempts = 0;
+        service = NewPollingService(
+            () => 4,
+            () => checkpoint,
+            value => checkpoint = value,
+            json => processed.Add(RecordAddress(json)),
+            addr =>
+            {
+                attempts++;
+                return attempts <= 2 ? "Message :timeout" : RecordJson(addr);
+            });
+
+        service.PollOnceAsync(CancellationToken.None).GetAwaiter().GetResult();
+        Check("43. getLog повторяется после сбоя", checkpoint == "4" && processed.Count == 1 &&
+            processed[0] == 4 && attempts == 3,
+            $"checkpoint={checkpoint}, processed={string.Join(",", processed)}, attempts={attempts}");
+
+        // 44. getLog падает все попытки: чекпоинт не двигается, затем повтор.
+        processed.Clear();
+        checkpoint = "3";
+        bool failGetLog = true;
+        service = NewPollingService(
+            () => 4,
+            () => checkpoint,
+            value => checkpoint = value,
+            json => processed.Add(RecordAddress(json)),
+            addr => failGetLog ? "Message :timeout" : RecordJson(addr));
+
+        service.PollOnceAsync(CancellationToken.None).GetAwaiter().GetResult();
+        Check("44. при сбое getLog чекпоинт не двигается", checkpoint == "3" && processed.Count == 0,
+            $"checkpoint={checkpoint}, processed={processed.Count}");
+
+        failGetLog = false;
+        service.PollOnceAsync(CancellationToken.None).GetAwaiter().GetResult();
+        Check("44a. после восстановления запись дочитана", checkpoint == "4" && processed.Count == 1,
+            $"checkpoint={checkpoint}, processed={processed.Count}");
+
+        // 45. Догонка ограничена 50 записями за цикл.
+        processed.Clear();
+        checkpoint = "0";
+        int many = 55;
+        service = NewPollingService(
+            () => many,
+            () => checkpoint,
+            value => checkpoint = value,
+            json => processed.Add(RecordAddress(json)),
+            addr => RecordJson(addr));
+
+        service.PollOnceAsync(CancellationToken.None).GetAwaiter().GetResult();
+        Check("45. догонка не более 50 записей", checkpoint == "50" && processed.Count == 50,
+            $"checkpoint={checkpoint}, processed={processed.Count}");
+
+        service.PollOnceAsync(CancellationToken.None).GetAwaiter().GetResult();
+        Check("45a. остаток дочитан на следующем цикле", checkpoint == "55" && processed.Count == 55,
+            $"checkpoint={checkpoint}, processed={processed.Count}");
+
+        // 46. Адрес перезаписан: getLog(4) вернул запись 6 — не зацикливаемся.
+        processed.Clear();
+        checkpoint = "3";
+        service = NewPollingService(
+            () => 6,
+            () => checkpoint,
+            value => checkpoint = value,
+            json => processed.Add(RecordAddress(json)),
+            addr => RecordJson(addr < 4 ? addr : 6));
+
+        service.PollOnceAsync(CancellationToken.None).GetAwaiter().GetResult();
+        Check("46. перезаписанный адрес не зацикливает догонку",
+            checkpoint == "6" && processed.Count == 1 && processed[0] == 6,
+            $"checkpoint={checkpoint}, processed={string.Join(",", processed)}");
+    }
+
+    private static AlcoPollingService NewPollingService(
+        Func<int> getLast,
+        Func<string> getCheckpoint,
+        Action<string> saveCheckpoint,
+        Action<string> processRecord,
+        Func<int, string> getLogResponse)
+    {
+        return new AlcoPollingService(
+            (request, token) =>
+            {
+                if (request.Contains("getLogInf"))
+                    return Task.FromResult($"{{\"LastRecord\":{{\"MemAddr\":{getLast()}}}}}");
+
+                int address = RequestAddress(request);
+                return Task.FromResult(getLogResponse(address));
+            },
+            getCheckpoint,
+            saveCheckpoint,
+            (json, token) =>
+            {
+                processRecord(json);
+                return Task.CompletedTask;
+            },
+            (milliseconds, token) => Task.CompletedTask,
+            _ => { },
+            _ => { });
+    }
+
+    private static int RequestAddress(string request)
+    {
+        const string marker = "\"MemAddr\":\"";
+        int start = request.IndexOf(marker, StringComparison.Ordinal);
+        if (start < 0)
+            return -1;
+
+        start += marker.Length;
+        int end = request.IndexOf('"', start);
+        return int.Parse(request.Substring(start, end - start), CultureInfo.InvariantCulture);
+    }
+
+    private static int RecordAddress(string json)
+    {
+        const string marker = "\"MemAddr\":";
+        int start = json.IndexOf(marker, StringComparison.Ordinal);
+        if (start < 0)
+            return -1;
+
+        start += marker.Length;
+        int end = start;
+        while (end < json.Length && char.IsDigit(json[end]))
+            end++;
+        return int.Parse(json.Substring(start, end - start), CultureInfo.InvariantCulture);
+    }
+
+    private static string RecordJson(int address)
+    {
+        return "{\"Records\":[{\"MemAddr\":" + address +
+               ",\"Code\":4,\"Date\":\"2026-12-02\",\"Time\":\"10:00:00\",\"Result\":0.0}]}";
     }
 
     private static void ElementTextTests()
@@ -459,6 +644,10 @@ internal static class XmlParserHarness
             Check("26a. миграция: GridRowsLimit=30", settings.GetGridRowsLimit() == 30);
             Check("26b. миграция: DataPath пуст", settings.GetDataPath() == string.Empty);
             Check("26c. миграция: Autostart включён", settings.GetAutostart());
+            Check("26d. чекпоинт устройства пуст по умолчанию", settings.GetAlcoLastRecord() == string.Empty);
+
+            settings.SetAlcoLastRecord("16530");
+            Check("26e. чекпоинт устройства сохраняется", settings.GetAlcoLastRecord() == "16530");
 
             settings.ReWriteSettingsInner(settings.InnerTable, "10.0.0.1", "auth", "key", "1", "30",
                 "5", dir, "25", "0");
@@ -469,6 +658,9 @@ internal static class XmlParserHarness
                 settings.GetGridRowsLimit() == 25 &&
                 settings.GetDataPath() == dir &&
                 !settings.GetAutostart());
+
+            Check("27b. ReWrite не сбрасывает чекпоинт устройства",
+                settings.GetAlcoLastRecord() == "16530");
 
             string[] inner = settings.GetSettingString(settings.InnerTable);
             Check("27a. IP и ключи сохраняются",

@@ -33,7 +33,8 @@ namespace AlcoBarrier
                          $"SyncMinutes TEXT NOT NULL DEFAULT '{DefaultSyncMinutes}', " +
                          $"DataPath TEXT NOT NULL DEFAULT '', " +
                          $"GridRowsLimit TEXT NOT NULL DEFAULT '{DefaultGridRowsLimit}', " +
-                         $"Autostart TEXT NOT NULL DEFAULT '1');";
+                         $"Autostart TEXT NOT NULL DEFAULT '1', " +
+                         $"AlcoLastRecord TEXT NOT NULL DEFAULT '');";
             Write(SqlCommand);
 
             SqlCommand = $"CREATE TABLE IF NOT EXISTS {AlcoTable} " +
@@ -63,6 +64,7 @@ namespace AlcoBarrier
             AddColumnIfMissing(existing, "DataPath", string.Empty);
             AddColumnIfMissing(existing, "GridRowsLimit", DefaultGridRowsLimit.ToString(CultureInfo.InvariantCulture));
             AddColumnIfMissing(existing, "Autostart", "1");
+            AddColumnIfMissing(existing, "AlcoLastRecord", string.Empty);
         }
 
         private void AddColumnIfMissing(HashSet<string> existing, string name, string defaultValue)
@@ -188,6 +190,22 @@ namespace AlcoBarrier
         public bool GetAutostart()
         {
             return GetIntSetting("Autostart", 1) != 0;
+        }
+
+        /// <summary>
+        /// Последний обработанный адрес памяти алкотестера (чекпоинт опроса).
+        /// Пустая строка — чекпоинта ещё нет (первый запуск после обновления).
+        /// </summary>
+        public string GetAlcoLastRecord()
+        {
+            string[] res = Read($"SELECT AlcoLastRecord FROM {InnerTable} LIMIT 1;");
+            return res == null || res[0] == null ? string.Empty : res[0].Trim();
+        }
+
+        public void SetAlcoLastRecord(string value)
+        {
+            Write($"UPDATE {InnerTable} SET AlcoLastRecord = @value WHERE id = 1;",
+                ("@value", value ?? string.Empty));
         }
 
         private int GetIntSetting(string column, int defaultValue)
