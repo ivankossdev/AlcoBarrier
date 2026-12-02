@@ -30,11 +30,6 @@ namespace AlcoBarrier
             };
         }
 
-        async public Task<string> GetRequestCmd(string request)
-        {
-            return await GetRequestCmd(request, CancellationToken.None);
-        }
-
         async public Task<string> GetRequestCmd(string request, CancellationToken token)
         {
             string responseBody;

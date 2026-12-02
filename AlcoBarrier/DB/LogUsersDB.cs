@@ -66,32 +66,5 @@ namespace AlcoBarrier
         {
             Write("PRAGMA wal_checkpoint(TRUNCATE);");
         }
-
-        public List<string[]> ReadRows()
-        {
-            return ReadListArray($"SELECT date, time, promille, cardnum, user FROM loguser;");
-        }
-
-        public List<string[]> SortByDate(string date)
-        {
-            return ReadListArray(
-                "SELECT date, time, promille, cardnum, user FROM loguser WHERE date = @date",
-                ("@date", date));
-        }
-
-        public List<string[]> SortByNumCardAndDate(string NumCard, string Date)
-        {
-            return ReadListArray(
-                "SELECT date, time, promille, cardnum, user FROM loguser WHERE cardnum LIKE @cardnum AND date = @date",
-                ("@cardnum", "%" + NumCard + "%"),
-                ("@date", Date));
-        }
-
-        public List<string[]> SortByNumCard(string NumCard)
-        {
-            return ReadListArray(
-                "SELECT date, time, promille, cardnum, user FROM loguser WHERE cardnum LIKE @cardnum",
-                ("@cardnum", "%" + NumCard + "%"));
-        }
     }
 }

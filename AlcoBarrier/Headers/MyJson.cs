@@ -7,19 +7,6 @@ namespace AlcoBarrier
 {
     public class MyJson
     {
-
-        public string CreateLogMessage(string memoryAddr)
-        {
-            var forecastObject = new JsonObject
-            {
-                ["cmdType"] = "getLog",
-                ["Position"] = "fromAddr",
-                ["MemAddr"] = memoryAddr
-            };
-
-            return forecastObject.ToJsonString();
-        }
-
         public string CmdTypeHeader(string command)
         {
             try

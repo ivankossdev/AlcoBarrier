@@ -126,7 +126,6 @@
     </Compile>
     <Compile Include="Requests\RequestAlcoReader.cs" />
     <Compile Include="Requests\AlcoPollingService.cs" />
-    <Compile Include="Requests\InnerageCommandBuilder.cs" />
     <Compile Include="Requests\RequestInner.cs" />
     <Compile Include="MainForm.cs">
       <SubType>Form</SubType>

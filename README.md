@@ -14,8 +14,8 @@
 | `SettingsForm` | Диалог настроек (IP, ключи, блокировка, синхронизация, каталог данных, автозапуск, строки в таблице) |
 | `Requests/RequestAlcoReader` | HTTP-клиент алкотестера (`http://<ip>:443/cmd`, JSON-команды `getInf`, `getLogInf`, `getLog`) |
 | `Requests/RequestInner` | REST-клиент Innerage: `SystemInfo`, `User/User?FullObject=True`, `User/AddOrUpdate` |
-| `Requests/InnerageCommandBuilder` | Безопасная сборка XML-команды `AddOrUpdate` (экранирование значений) |
-| `Headers/InnerageXmlParser` | Разбор XML Innerage: сотрудники/карты, тексты `SystemInfo`/`CommandProgress` |
+| `Requests/AlcoPollingService` | Опрос устройства с чекпоинтом, повторами `getLog` и догонкой пропущенных записей |
+| `Headers/InnerageXmlParser` | Разбор XML Innerage, сборка полного набора карт для `AddOrUpdate` |
 | `Headers/MyJson` | Разбор JSON алкотестера, выбор кода карты (Wiegand), признак «выше порога» |
 | `DB/*` | SQLite-слой: `employees`, `events`, `loguser`, `settings`; `DataDirectory` — каталоги данных |
 | `Autostart` | Автозапуск при входе пользователя (HKCU `Run`) |
@@ -239,7 +239,6 @@ powershell -ExecutionPolicy Bypass -File tests\run-xml-parser-tests.ps1
 
 - разбор XML Innerage: безопасность (XXE, entity-бомбы), namespace/комментарии/пробелы,
   несколько карт, `Ref` на разной глубине, дубли, невалидные ответы;
-- сборку XML-команды: структуру и экранирование значений;
 - разбор JSON алкотестера: код 4 не создаёт блокировку, код 5 — создаёт, прочие коды игнорируются;
 - миграцию `settings.db`: новые колонки, значения по умолчанию, сохранение/чтение настроек;
 - сопоставление карты по хвосту `hex` (код `40452` → `0x9E04` → карта `…159E04`);

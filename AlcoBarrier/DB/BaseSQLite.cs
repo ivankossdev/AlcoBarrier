@@ -3,9 +3,6 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
 
 namespace AlcoBarrier
 {
@@ -76,19 +73,6 @@ namespace AlcoBarrier
             }
         }
 
-        protected void Write(List<string> data)
-        {
-            using (var connection = GetConnection())
-            {
-                foreach (string _data in data)
-                {
-                    var command = connection.CreateCommand();
-                    command.CommandText = _data;
-                    command.ExecuteNonQuery();
-                }
-            }
-        }
-
         protected string[] Read(string sqlCommand)
         {
             string[] result = null;
@@ -147,56 +131,6 @@ namespace AlcoBarrier
             return result;
         }
 
-        protected List<string> ReadList(string sqlCommand)
-        {
-            List<string> result = new List<string>();
-            using (var connection = GetConnection())
-            {
-                var command = connection.CreateCommand();
-                command.CommandText = sqlCommand;
-
-                using (var reader = command.ExecuteReader())
-                {
-                    int lenghtArray = reader.FieldCount;
-                    var sb = new StringBuilder();
-                    while (reader.Read())
-                    {
-                        sb.Clear();
-                        for (int i = 0; i < lenghtArray; i++)
-                        {
-                            sb.Append(SafeGetString(reader, i)).Append(' ');
-                        }
-                        result.Add(sb.ToString());
-                    }
-                }
-            }
-            return result;
-        }
-
-        protected List<string> ReadList(string sqlCommand, params (string Name, object Value)[] parameters)
-        {
-            List<string> result = new List<string>();
-            using (var connection = GetConnection())
-            {
-                using (var command = BuildCommand(connection, sqlCommand, parameters))
-                using (var reader = command.ExecuteReader())
-                {
-                    int lenghtArray = reader.FieldCount;
-                    var sb = new StringBuilder();
-                    while (reader.Read())
-                    {
-                        sb.Clear();
-                        for (int i = 0; i < lenghtArray; i++)
-                        {
-                            sb.Append(SafeGetString(reader, i)).Append(' ');
-                        }
-                        result.Add(sb.ToString());
-                    }
-                }
-            }
-            return result;
-        }
-
         protected List<string[]> ReadListArray(string sqlCommand)
         {
             List<string[]> result = new List<string[]>();
@@ -205,23 +139,6 @@ namespace AlcoBarrier
                 var command = connection.CreateCommand();
                 command.CommandText = sqlCommand;
 
-                using (var reader = command.ExecuteReader())
-                {
-                    while (reader.Read())
-                    {
-                        result.Add(ArrayString(reader));
-                    }
-                }
-            }
-            return result;
-        }
-
-        protected List<string[]> ReadListArray(string sqlCommand, params (string Name, object Value)[] parameters)
-        {
-            List<string[]> result = new List<string[]>();
-            using (var connection = GetConnection())
-            {
-                using (var command = BuildCommand(connection, sqlCommand, parameters))
                 using (var reader = command.ExecuteReader())
                 {
                     while (reader.Read())
