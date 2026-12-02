@@ -50,6 +50,7 @@ namespace AlcoBarrier
         private int _gridRowsLimit = SettingsDB.DefaultGridRowsLimit;
         private SettingsDB _settingsDb;
         private NotifyIcon _notifyIcon;
+        private bool _trayHintShown;
         private bool _exitRequested;
 
         public MainForm()
@@ -870,9 +871,16 @@ namespace AlcoBarrier
         private void HideToTray()
         {
             Hide();
-            if (_notifyIcon != null)
-                _notifyIcon.ShowBalloonTip(3000, "AlcoBarrier",
-                    "Свёрнуто в трей, контроль продолжается.", ToolTipIcon.Info);
+
+            // Подсказка один раз за запуск: как выйти, а не искать процесс.
+            if (_notifyIcon != null && !_trayHintShown)
+            {
+                _trayHintShown = true;
+                _notifyIcon.ShowBalloonTip(5000, "AlcoBarrier",
+                    "Свёрнуто в трей, контроль продолжается. " +
+                    "Выход — правый клик по иконке → «Выход».",
+                    ToolTipIcon.Info);
+            }
         }
 
         private void ExitApplication()
