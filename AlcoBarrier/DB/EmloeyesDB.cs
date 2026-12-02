@@ -94,46 +94,71 @@ namespace AlcoBarrier
         /// ИЗМЕНЕНО: код — десятичное число (например, 40452), а в Innerage карта
         /// хранится как CardData/hex (например, 1A0000000000000000159E04).
         /// Сопоставление идёт по последним 4 hex-цифрам hex: 40452 = 0x9E04.
+        /// Если подходящих карт несколько — возвращает null и пишет WARNING.
         /// </summary>
         public string GetNameCard(string code)
         {
-            string suffix = ToHexSuffix(code);
-            if (suffix != null)
-            {
-                string[] byHex = Read(
-                    "SELECT name FROM employees WHERE hex LIKE '%' || @suffix",
-                    ("@suffix", suffix));
-                if (byHex != null) return byHex[0];
-            }
-
-            // Резерв: точное совпадение с code (старые карты с десятичным кодом).
-            string[] res = Read(
-                "SELECT name FROM employees WHERE code = @code",
-                ("@code", code));
-            if (res == null) return null;
-            return res[0];
+            string[] row = FindCardRow(code);
+            return row?[4];
         }
 
         /// <summary>
         /// Параметры карты для блокировки: [iduser, code, hex, CardTemplate].
         /// ИЗМЕНЕНО: поиск по хвосту hex (см. GetNameCard), CardNumberNumeric удалён.
+        /// При неоднозначном совпадении возвращает null (блокировка не выполняется).
         /// </summary>
         public string[] GetUserParam(string code)
         {
+            string[] row = FindCardRow(code);
+            if (row == null)
+                return null;
+
+            return new[] { row[0], row[1], row[2], row[3] };
+        }
+
+        private string[] FindCardRow(string code)
+        {
             string suffix = ToHexSuffix(code);
+
             if (suffix != null)
             {
-                string[] byHex = Read(
-                    "SELECT iduser, code, hex, CardTemplate FROM employees WHERE hex LIKE '%' || @suffix",
+                List<string[]> byHex = ReadListArray(
+                    "SELECT iduser, code, hex, CardTemplate, name FROM employees " +
+                    "WHERE hex LIKE '%' || @suffix",
                     ("@suffix", suffix));
-                if (byHex != null) return byHex;
+
+                if (byHex.Count > 0)
+                    return ResolveAmbiguity(byHex, code);
             }
 
-            string[] res = Read(
-                "SELECT iduser, code, hex, CardTemplate FROM employees WHERE code = @code",
+            List<string[]> exact = ReadListArray(
+                "SELECT iduser, code, hex, CardTemplate, name FROM employees WHERE code = @code",
                 ("@code", code));
-            if (res == null) return null;
-            return res;
+
+            return ResolveAmbiguity(exact, code);
+        }
+
+        private static string[] ResolveAmbiguity(List<string[]> rows, string code)
+        {
+            if (rows == null || rows.Count == 0)
+                return null;
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var hexes = new List<string>();
+
+            foreach (string[] row in rows)
+            {
+                string key = row[0] + "|" + row[1] + "|" + row[2];
+                if (seen.Add(key))
+                    hexes.Add(row[2]);
+            }
+
+            if (seen.Count == 1)
+                return rows[0];
+
+            Logger.Warning($"Карта {code} неоднозначна: подходят {seen.Count} карт " +
+                           $"({string.Join(", ", hexes)}); блокировка пропущена");
+            return null;
         }
 
         /// <summary>

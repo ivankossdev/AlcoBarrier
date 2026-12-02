@@ -52,6 +52,7 @@ internal static class XmlParserHarness
         ElementTextTests();
         MeasurementTests();
         DeviceEventTests();
+        AmbiguityTests();
         SettingsTests();
         LogRetentionTests();
         LogRotationTests();
@@ -633,6 +634,48 @@ internal static class XmlParserHarness
 
         return $"{deviceEvent.Code}|{deviceEvent.Date}|{deviceEvent.Time}|" +
                $"{deviceEvent.CardNumber}|{deviceEvent.EmployeeName}|{deviceEvent.Description}";
+    }
+
+    private static void AmbiguityTests()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "alcobarrier-ambiguous-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+
+        try
+        {
+            var employees = new EmloeyesDB("employees") { Path = dir };
+            employees.CreateDB();
+            employees.ReplaceAll(new List<EmployeeCard>
+            {
+                new EmployeeCard
+                {
+                    UserName = "Первый",
+                    UserAddress = "U1",
+                    CardNumber = "1A0000000000000000159E04",
+                    CardData = "1A0000000000000000159E04",
+                    CardId = "id1",
+                    CardTemplate = "TM60"
+                },
+                new EmployeeCard
+                {
+                    UserName = "Второй",
+                    UserAddress = "U2",
+                    CardNumber = "1A0000000000000000259E04",
+                    CardData = "1A0000000000000000259E04",
+                    CardId = "id2",
+                    CardTemplate = "TM60"
+                }
+            });
+
+            Check("30h. неоднозначная карта: сотрудник не найден",
+                employees.GetNameCard("40452") == null);
+            Check("30i. неоднозначная карта: параметры не выдаются",
+                employees.GetUserParam("40452") == null);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
     }
 
     private static void SettingsTests()

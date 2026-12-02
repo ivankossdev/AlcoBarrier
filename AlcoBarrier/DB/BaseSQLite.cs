@@ -150,6 +150,23 @@ namespace AlcoBarrier
             return result;
         }
 
+        protected List<string[]> ReadListArray(string sqlCommand, params (string Name, object Value)[] parameters)
+        {
+            List<string[]> result = new List<string[]>();
+            using (var connection = GetConnection())
+            {
+                using (var command = BuildCommand(connection, sqlCommand, parameters))
+                using (var reader = command.ExecuteReader())
+                {
+                    while (reader.Read())
+                    {
+                        result.Add(ArrayString(reader));
+                    }
+                }
+            }
+            return result;
+        }
+
         private string[] ArrayString(SqliteDataReader Data)
         {
             int LengthArray = Data.FieldCount;

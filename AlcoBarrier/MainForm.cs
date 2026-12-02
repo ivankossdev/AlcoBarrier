@@ -314,31 +314,14 @@ namespace AlcoBarrier
                     string[] data = await Task.Run(() => emploeyesDB.GetUserParam(rows[4]), token);
                     if (data != null)
                     {
-                        List<string[]> pendingEvents = await RunEventsAsync(
-                            () =>
-                            {
-                                events.WriteEvent(data, CreateBlockTime(SetHour, SetMinute));
-                                return events.ReadEventList();
-                            },
+                        await RunEventsAsync(
+                            () => events.WriteEvent(data, CreateBlockTime(SetHour, SetMinute)),
                             token);
 
-                        foreach (string[] s in pendingEvents)
-                        {
-                            if (token.IsCancellationRequested) return;
-
-                            string[] freshEvent = await Task.Run(
-                                () => emploeyesDB.GetUserParam(s[1]), token);
-
-                            if (freshEvent == null)
-                            {
-                                Logger.Warning($"events: карта {s[1]} отсутствует в employees, " +
-                                               $"разблокировка события id={s[0]} пропущена");
-                                continue;
-                            }
-
-                            await requestInner.BlockedUser(false,
-                                freshEvent[0], freshEvent[2], freshEvent[3], token);
-                        }
+                        // ИЗМЕНЕНО: после положительного замера разблокируется только
+                        // карта текущего замера, а не все ожидающие события.
+                        await requestInner.BlockedUser(false,
+                            data[0], data[2], data[3], token);
                     }
                     else
                     {
