@@ -169,6 +169,7 @@ namespace AlcoBarrier
             bool block,
             string userAddress,
             string cardHex,
+            string fallbackCardTemplate,
             CancellationToken token)
         {
             if (string.IsNullOrWhiteSpace(userAddress) || string.IsNullOrWhiteSpace(cardHex))
@@ -181,25 +182,17 @@ namespace AlcoBarrier
             {
                 token.ThrowIfCancellationRequested();
 
-                string getUserUrl = $"http://{IpAddress}/restApi/v2/User/User?FullObject=True" +
-                                    $"&Address={Uri.EscapeDataString(userAddress)}";
+                string responseBody = await GetUserFullXmlAsync(userAddress, token);
+                if (responseBody == null)
+                    return false;
 
-                string responseBody;
-                using (HttpResponseMessage response = await client.GetAsync(getUserUrl, token))
-                {
-                    if (!response.IsSuccessStatusCode)
-                    {
-                        string body = await ReadBodySnippetAsync(response);
-                        Logger.Warning($"BlockedUser: GET {userAddress} — HTTP {(int)response.StatusCode} " +
-                                       $"{response.ReasonPhrase}: {body}");
-                        return false;
-                    }
-
-                    responseBody = await response.Content.ReadAsStringAsync();
-                }
+                InnerageXmlParser.TryGetCardSnapshot(responseBody, cardHex,
+                    out _, out string beforeSignature, out int beforeCount, out _);
+                string othersBefore = InnerageXmlParser.GetOtherCardsStateSignature(responseBody, cardHex);
 
                 if (!InnerageXmlParser.TryBuildCardStateUpdate(
-                        responseBody, cardHex, block, out string updatedUserXml, out string error))
+                        responseBody, cardHex, block, fallbackCardTemplate,
+                        out string updatedUserXml, out string error))
                 {
                     Logger.Warning($"BlockedUser block={block}, address={userAddress}: {error}");
                     return false;
@@ -218,11 +211,62 @@ namespace AlcoBarrier
                                        $"{RequestAlcoReader.Snippet(body)}");
                         return false;
                     }
+                }
 
-                    string message = InnerageXmlParser.GetElementText(body, "Message");
-                    Logger.Info($"BlockedUser block={block}, address={userAddress}: {message}");
+                // Пост-проверка: Integriti может ответить 200, но не применить State
+                // (например, если в <Card> передан атрибут ID).
+                string verifyBody = await GetUserFullXmlAsync(userAddress, token);
+                if (verifyBody == null)
+                {
+                    Logger.Warning($"BlockedUser block={block}, address={userAddress}: " +
+                                   "не удалось перечитать карту для проверки");
                     return true;
                 }
+
+                if (!InnerageXmlParser.TryGetCardSnapshot(verifyBody, cardHex,
+                        out string afterState, out string afterSignature, out int afterCount,
+                        out string snapshotError))
+                {
+                    Logger.Error($"BlockedUser block={block}, address={userAddress}: " +
+                                 $"пост-проверка не удалась: {snapshotError}");
+                    return false;
+                }
+
+                string expectedState = block ? "Unused" : "Active";
+                if (!string.Equals(afterState, expectedState, StringComparison.OrdinalIgnoreCase))
+                {
+                    Logger.Error($"BlockedUser block={block}, address={userAddress}: " +
+                                 $"State={afterState}, ожидался {expectedState} — блокировка не применена");
+                    return false;
+                }
+
+                if (beforeCount > 0 && afterCount < beforeCount)
+                {
+                    Logger.Error($"BlockedUser block={block}, address={userAddress}: " +
+                                 $"карт было {beforeCount}, стало {afterCount} — потеря карт!");
+                    return false;
+                }
+
+                if (!string.IsNullOrEmpty(beforeSignature) &&
+                    !string.Equals(beforeSignature, afterSignature, StringComparison.Ordinal))
+                {
+                    Logger.Error($"BlockedUser block={block}, address={userAddress}: " +
+                                 "после обновления изменились поля карты " +
+                                 $"(до: {beforeSignature}; после: {afterSignature})");
+                }
+
+                string othersAfter = InnerageXmlParser.GetOtherCardsStateSignature(verifyBody, cardHex);
+                if (!string.IsNullOrEmpty(othersBefore) &&
+                    !string.Equals(othersBefore, othersAfter, StringComparison.Ordinal))
+                {
+                    Logger.Error($"BlockedUser block={block}, address={userAddress}: " +
+                                 "изменились состояния других карт пользователя " +
+                                 $"(до: {othersBefore}; после: {othersAfter})");
+                    return false;
+                }
+
+                Logger.Info($"BlockedUser block={block}, address={userAddress}: State={afterState}");
+                return true;
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
@@ -232,6 +276,25 @@ namespace AlcoBarrier
             {
                 Logger.Warning($"BlockedUser block={block}, address={userAddress} не выполнено: {e.Message}");
                 return false;
+            }
+        }
+
+        private async Task<string> GetUserFullXmlAsync(string userAddress, CancellationToken token)
+        {
+            string url = $"http://{IpAddress}/restApi/v2/User/User?FullObject=True" +
+                         $"&Address={Uri.EscapeDataString(userAddress)}";
+
+            using (HttpResponseMessage response = await client.GetAsync(url, token))
+            {
+                if (!response.IsSuccessStatusCode)
+                {
+                    string body = await ReadBodySnippetAsync(response);
+                    Logger.Warning($"BlockedUser: GET {userAddress} — HTTP {(int)response.StatusCode} " +
+                                   $"{response.ReasonPhrase}: {body}");
+                    return null;
+                }
+
+                return await response.Content.ReadAsStringAsync();
             }
         }
 

@@ -22,6 +22,7 @@ internal static class XmlParserHarness
     private static MethodInfo _elementText;
     private static MethodInfo _getNextPageUrl;
     private static MethodInfo _buildCardUpdate;
+    private static MethodInfo _cardSnapshot;
 
     private static int Main()
     {
@@ -35,9 +36,10 @@ internal static class XmlParserHarness
         _elementText = parser.GetMethod("GetElementText", flags);
         _getNextPageUrl = parser.GetMethod("GetNextPageUrl", flags);
         _buildCardUpdate = parser.GetMethod("TryBuildCardStateUpdate", flags);
+        _cardSnapshot = parser.GetMethod("TryGetCardSnapshot", flags);
 
         if (_parseCards == null || _elementText == null || _getNextPageUrl == null ||
-            _buildCardUpdate == null)
+            _buildCardUpdate == null || _cardSnapshot == null)
         {
             Console.WriteLine("Не найдены методы InnerageXmlParser — харнесс не соответствует сборке.");
             return 99;
@@ -205,17 +207,25 @@ internal static class XmlParserHarness
         const string userXml =
             "<PagedQueryResult><Rows><User PartitionID=\"0\" ID=\"U1\"><Address>U1</Address><Cards>" +
             "<Card ID=\"card-1\"><ID>card-1</ID><RowVersion>10</RowVersion>" +
-            "<Name>1A0000000000000000159E04</Name><CardData>1A0000000000000000159E04</CardData>" +
+            "<Name>1A0000000000000000159E04</Name><Notes>note-1</Notes>" +
+            "<Site><Ref Type=\"SiteKeyword\" PartitionID=\"0\" ID=\"3\" Name=\"MNV\" /></Site>" +
+            "<CardData>1A0000000000000000159E04</CardData>" +
             "<CardNumber>1A0000000000000000159E04</CardNumber><State>Active</State>" +
-            "<CardType><Ref Type=\"CardTemplate\" PartitionID=\"0\" ID=\"TM60\" /></CardType></Card>" +
+            "<StartDateTime>2026-01-01T00:00:00</StartDateTime>" +
+            "<ExpiryDateTime>2027-01-01T00:00:00</ExpiryDateTime>" +
+            "<CardType><Ref Type=\"CardTemplate\" PartitionID=\"0\" ID=\"TM60\" /></CardType>" +
+            "<CardSerialNumber>SN1</CardSerialNumber>" +
+            "<CardNumberNumeric>0</CardNumberNumeric><IssueNumber>0</IssueNumber></Card>" +
             "<Card ID=\"card-2\"><ID>card-2</ID><RowVersion>11</RowVersion>" +
-            "<Name>1A00000000000000004F95D1</Name><CardData>1A00000000000000004F95D1</CardData>" +
+            "<Name>1A00000000000000004F95D1</Name><Notes></Notes>" +
+            "<CardData>1A00000000000000004F95D1</CardData>" +
             "<CardNumber>1A00000000000000004F95D1</CardNumber><State>Unused</State>" +
             "<CardType><Ref Type=\"CardTemplate\" PartitionID=\"0\" ID=\"TM60\" /></CardType></Card>" +
             "</Cards></User></Rows></PagedQueryResult>";
 
-        bool ok = BuildCardUpdate(userXml, "1A0000000000000000159E04", true,
-            out string updated, out string error);
+        const string target = "1A0000000000000000159E04";
+
+        bool ok = BuildCardUpdate(userXml, target, true, null, out string updated, out string error);
         Check("1g. обновление собирает все карты пользователя", ok, error);
 
         XmlDocument document = Load(updated);
@@ -228,23 +238,71 @@ internal static class XmlParserHarness
             AttributeOf(document, "//User/Cards/Card[CardData='1A00000000000000004F95D1']/CardType/Ref", "ID") == "TM60",
             updated);
         Check("1k. отсутствующая карта не обновляется",
-            !BuildCardUpdate(userXml, "DEADBEEF", true, out _, out string missingError) &&
+            !BuildCardUpdate(userXml, "DEADBEEF", true, null, out _, out string missingError) &&
             !string.IsNullOrEmpty(missingError), missingError);
 
-        Check("1l. ID и RowVersion карты сохраняются",
-            AttributeOf(document, "//User/Cards/Card[CardData='1A0000000000000000159E04']", "ID") == "card-1" &&
-            TextOf(document, "//User/Cards/Card[CardData='1A0000000000000000159E04']/ID") == "card-1" &&
-            TextOf(document, "//User/Cards/Card[CardData='1A0000000000000000159E04']/RowVersion") == "10",
+        Check("1l. ID и RowVersion карты не отправляются",
+            AttributeOf(document, "//User/Cards/Card[CardData='1A0000000000000000159E04']", "ID") == null &&
+            TextOf(document, "//User/Cards/Card[CardData='1A0000000000000000159E04']/ID") == null &&
+            TextOf(document, "//User/Cards/Card[CardData='1A0000000000000000159E04']/RowVersion") == null,
             updated);
+
+        Check("1m. критичные поля карты сохранены",
+            TextOf(document, "//User/Cards/Card[CardData='1A0000000000000000159E04']/Notes") == "note-1" &&
+            TextOf(document, "//User/Cards/Card[CardData='1A0000000000000000159E04']/ExpiryDateTime") == "2027-01-01T00:00:00" &&
+            TextOf(document, "//User/Cards/Card[CardData='1A0000000000000000159E04']/CardSerialNumber") == "SN1" &&
+            AttributeOf(document, "//User/Cards/Card[CardData='1A0000000000000000159E04']/Site/Ref", "ID") == "3",
+            updated);
+
+        GetCardSnapshot(userXml, target, out string stateBefore, out string signatureBefore,
+            out int countBefore, out string snapshotErrorBefore);
+        GetCardSnapshot(updated, target, out string stateAfter, out string signatureAfter,
+            out int countAfter, out string snapshotErrorAfter);
+        Check("1n. пост-проверка: состояние изменилось", stateAfter == "Unused",
+            $"{stateBefore}->{stateAfter}, {snapshotErrorAfter}");
+        Check("1o. пост-проверка: подпись полей не изменилась",
+            signatureBefore == signatureAfter && countBefore == countAfter &&
+            string.IsNullOrEmpty(snapshotErrorBefore) && string.IsNullOrEmpty(snapshotErrorAfter),
+            $"before={signatureBefore}; after={signatureAfter}");
+
+        const string noTemplateXml =
+            "<PagedQueryResult><Rows><User Address=\"U1\"><Cards><Card>" +
+            "<Name>X</Name><CardData>1A0000000000000000AAAA</CardData>" +
+            "<CardNumber>1A0000000000000000AAAA</CardNumber><State>Active</State>" +
+            "<CardType /></Card></Cards></User></Rows></PagedQueryResult>";
+
+        bool withFallback = BuildCardUpdate(noTemplateXml, "1A0000000000000000AAAA", true, "TM60",
+            out string fallbackXml, out string fallbackError);
+        Check("1p. пустой CardType: используется шаблон из events",
+            withFallback &&
+            AttributeOf(Load(fallbackXml), "//User/Cards/Card/CardType/Ref", "ID") == "TM60",
+            fallbackError);
+
+        bool withoutFallback = BuildCardUpdate(noTemplateXml, "1A0000000000000000AAAA", true, null,
+            out _, out string noTemplateError);
+        Check("1q. пустой CardType без шаблона — ошибка",
+            !withoutFallback && !string.IsNullOrEmpty(noTemplateError), noTemplateError);
     }
 
-    private static bool BuildCardUpdate(string xml, string card, bool block,
+    private static bool BuildCardUpdate(string xml, string card, bool block, string fallback,
         out string updated, out string error)
     {
-        object[] args = { xml, card, block, null, null };
+        object[] args = { xml, card, block, fallback, null, null };
         bool ok = (bool)_buildCardUpdate.Invoke(null, args);
-        updated = (string)args[3];
-        error = (string)args[4];
+        updated = (string)args[4];
+        error = (string)args[5];
+        return ok;
+    }
+
+    private static bool GetCardSnapshot(string xml, string card,
+        out string state, out string signature, out int count, out string error)
+    {
+        object[] args = { xml, card, null, null, 0, null };
+        bool ok = (bool)_cardSnapshot.Invoke(null, args);
+        state = (string)args[2];
+        signature = (string)args[3];
+        count = (int)args[4];
+        error = (string)args[5];
         return ok;
     }
 

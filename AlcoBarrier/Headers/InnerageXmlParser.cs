@@ -102,6 +102,7 @@ namespace AlcoBarrier
             string responseXml,
             string cardData,
             bool block,
+            string fallbackCardTemplate,
             out string updatedUserXml,
             out string error)
         {
@@ -178,47 +179,85 @@ namespace AlcoBarrier
                     continue;
 
                 XmlElement newCard = output.CreateElement("Card");
+                bool isTarget = ReferenceEquals(card, target);
 
-                // ID и RowVersion сохраняют существующую карту: без них Integriti
-                // пересоздаёт её (новый ID, CreationDate, сброс LastUsed).
-                string cardId = GetChildText(card, "ID");
-                if (string.IsNullOrEmpty(cardId))
-                    cardId = card.GetAttribute("ID");
-
-                string rowVersion = GetChildText(card, "RowVersion");
-                if (!string.IsNullOrEmpty(cardId))
+                // Для НЕцелевых карт передаём ID/RowVersion: Integriti обновит их
+                // на месте и не тронет State. Для целевой карты ID передавать нельзя:
+                // с ним сервер отвечает 200, но State игнорирует.
+                if (!isTarget)
                 {
-                    newCard.SetAttribute("ID", cardId);
-                    AddTextElement(output, newCard, "ID", cardId);
+                    string otherId = GetChildText(card, "ID");
+                    if (string.IsNullOrEmpty(otherId))
+                        otherId = card.GetAttribute("ID");
+
+                    string otherRowVersion = GetChildText(card, "RowVersion");
+                    if (!string.IsNullOrEmpty(otherId))
+                    {
+                        newCard.SetAttribute("ID", otherId);
+                        AddTextElement(output, newCard, "ID", otherId);
+                    }
+
+                    if (!string.IsNullOrEmpty(otherRowVersion))
+                        AddTextElement(output, newCard, "RowVersion", otherRowVersion);
                 }
 
-                if (!string.IsNullOrEmpty(rowVersion))
-                    AddTextElement(output, newCard, "RowVersion", rowVersion);
-
                 AddTextElement(output, newCard, "Name", GetChildText(card, "Name"));
+                AddTextElement(output, newCard, "Notes", GetChildText(card, "Notes"));
 
-                bool isTarget = ReferenceEquals(card, target);
+                XmlElement siteRef = FindChildRef(card, "Site");
+                if (siteRef != null)
+                {
+                    XmlElement site = output.CreateElement("Site");
+                    XmlElement siteRefCopy = output.CreateElement("Ref");
+                    CopyAttributes(siteRef, siteRefCopy);
+                    site.AppendChild(siteRefCopy);
+                    newCard.AppendChild(site);
+                }
+
                 AddTextElement(output, newCard, "State",
                     isTarget ? (block ? "Unused" : "Active") : GetChildText(card, "State"));
+
+                AddTextElement(output, newCard, "StartDateTime", GetChildText(card, "StartDateTime"));
+                AddTextElement(output, newCard, "ExpiryDateTime", GetChildText(card, "ExpiryDateTime"));
 
                 XmlElement cardType = output.CreateElement("CardType");
                 XmlElement cardRef = output.CreateElement("Ref");
                 cardRef.SetAttribute("Type", "CardTemplate");
 
-                XmlElement sourceRef = FindCardTypeRef(card);
+                XmlElement sourceRef = FindChildRef(card, "CardType");
+                string templateId = sourceRef?.GetAttribute("ID") ?? string.Empty;
+                if (string.IsNullOrEmpty(templateId) && isTarget)
+                    templateId = (fallbackCardTemplate ?? string.Empty).Trim();
+
+                if (string.IsNullOrEmpty(templateId))
+                {
+                    string dataForError = GetChildText(card, "CardData");
+                    error = $"у карты {dataForError} не задан CardTemplate";
+                    return false;
+                }
+
                 cardRef.SetAttribute("PartitionID", sourceRef?.GetAttribute("PartitionID") ?? "0");
-                cardRef.SetAttribute("ID", sourceRef?.GetAttribute("ID") ?? string.Empty);
+                cardRef.SetAttribute("ID", templateId);
                 cardType.AppendChild(cardRef);
                 newCard.AppendChild(cardType);
 
                 string data = GetChildText(card, "CardData");
                 string number = GetChildText(card, "CardNumber");
+                AddTextElement(output, newCard, "CardSerialNumber", GetChildText(card, "CardSerialNumber"));
                 AddTextElement(output, newCard, "CardNumber", string.IsNullOrEmpty(number) ? data : number);
-                AddTextElement(output, newCard, "CardNumberNumeric", "0");
-                AddTextElement(output, newCard, "IssueNumber", "0");
+                AddTextElement(output, newCard, "CardNumberNumeric", GetChildText(card, "CardNumberNumeric"));
+                AddTextElement(output, newCard, "IssueNumber", GetChildText(card, "IssueNumber"));
                 AddTextElement(output, newCard, "CardData", data);
-                newCard.AppendChild(output.CreateElement("ExternalCredentials"));
-                AddTextElement(output, newCard, "CloudCredentialType", "None");
+
+                XmlElement external = FindChildElement(card, "ExternalCredentials");
+                newCard.AppendChild(external != null
+                    ? output.ImportNode(external, true)
+                    : output.CreateElement("ExternalCredentials"));
+
+                AddTextElement(output, newCard, "CloudCredentialType",
+                    GetChildText(card, "CloudCredentialType") is string cloud && cloud.Length > 0
+                        ? cloud
+                        : "None");
 
                 cardsElement.AppendChild(newCard);
             }
@@ -227,21 +266,30 @@ namespace AlcoBarrier
             return true;
         }
 
-        private static XmlElement FindCardTypeRef(XmlElement card)
+        private static XmlElement FindChildElement(XmlElement parent, string localName)
         {
-            foreach (XmlNode child in card.ChildNodes)
+            foreach (XmlNode child in parent.ChildNodes)
             {
-                if (!(child is XmlElement cardType) || cardType.LocalName != "CardType")
-                    continue;
-
-                foreach (XmlNode refNode in cardType.ChildNodes)
+                if (child is XmlElement element &&
+                    string.Equals(element.LocalName, localName, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (refNode is XmlElement reference && reference.LocalName == "Ref")
-                        return reference;
+                    return element;
                 }
             }
 
             return null;
+        }
+
+        private static XmlElement FindChildRef(XmlElement parent, string parentLocalName)
+        {
+            XmlElement container = FindChildElement(parent, parentLocalName);
+            return container == null ? null : FindChildElement(container, "Ref");
+        }
+
+        private static void CopyAttributes(XmlElement source, XmlElement target)
+        {
+            foreach (XmlAttribute attribute in source.Attributes)
+                target.SetAttribute(attribute.Name, attribute.Value);
         }
 
         private static void AddTextElement(XmlDocument document, XmlElement parent, string name, string value)
@@ -249,6 +297,143 @@ namespace AlcoBarrier
             XmlElement element = document.CreateElement(name);
             element.InnerText = value ?? string.Empty;
             parent.AppendChild(element);
+        }
+
+        /// <summary>
+        /// Снимок критичных полей карты для пост-проверки после AddOrUpdate.
+        /// ID/RowVersion/CreationDate/ModifiedDate/LastUsed и State не входят:
+        /// Integriti пересоздаёт карту, а State меняется намеренно.
+        /// </summary>
+        public static bool TryGetCardSnapshot(
+            string responseXml,
+            string cardData,
+            out string state,
+            out string signature,
+            out int cardCount,
+            out string error)
+        {
+            state = null;
+            signature = null;
+            cardCount = 0;
+            error = null;
+
+            if (string.IsNullOrWhiteSpace(responseXml))
+            {
+                error = "пустой ответ Innerage";
+                return false;
+            }
+
+            if (!TryLoad(responseXml, out XmlDocument document, out string loadError))
+            {
+                error = loadError;
+                return false;
+            }
+
+            XmlElement user = FindFirstElement(document, "User");
+            if (user == null)
+            {
+                error = "в ответе нет элемента User";
+                return false;
+            }
+
+            XmlElement target = null;
+            foreach (XmlNode node in user.GetElementsByTagName("Card"))
+            {
+                if (!(node is XmlElement card))
+                    continue;
+
+                cardCount++;
+
+                if (target != null)
+                    continue;
+
+                string data = GetChildText(card, "CardData");
+                string number = GetChildText(card, "CardNumber");
+                if (string.Equals(data, cardData, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(number, cardData, StringComparison.OrdinalIgnoreCase))
+                {
+                    target = card;
+                }
+            }
+
+            if (target == null)
+            {
+                error = $"карта {cardData} не найдена у пользователя";
+                return false;
+            }
+
+            state = GetChildText(target, "State");
+            signature = BuildCardSignature(target);
+            return true;
+        }
+
+        /// <summary>
+        /// Подпись состояний всех карт пользователя, кроме указанной.
+        /// Нужна, чтобы обнаружить побочную разблокировку остальных карт.
+        /// </summary>
+        public static string GetOtherCardsStateSignature(string responseXml, string targetCardData)
+        {
+            if (string.IsNullOrWhiteSpace(responseXml))
+                return null;
+
+            if (!TryLoad(responseXml, out XmlDocument document, out _))
+                return null;
+
+            XmlElement user = FindFirstElement(document, "User");
+            if (user == null)
+                return null;
+
+            var parts = new List<string>();
+            foreach (XmlNode node in user.GetElementsByTagName("Card"))
+            {
+                if (!(node is XmlElement card))
+                    continue;
+
+                string data = GetChildText(card, "CardData");
+                string number = GetChildText(card, "CardNumber");
+                bool isTarget = string.Equals(data, targetCardData, StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(number, targetCardData, StringComparison.OrdinalIgnoreCase);
+                if (isTarget)
+                    continue;
+
+                parts.Add(data + "=" + GetChildText(card, "State"));
+            }
+
+            parts.Sort(StringComparer.Ordinal);
+            return string.Join("|", parts);
+        }
+
+        private static string BuildCardSignature(XmlElement card)
+        {
+            var parts = new List<string>
+            {
+                "Name=" + GetChildText(card, "Name"),
+                "Notes=" + GetChildText(card, "Notes"),
+                "Start=" + GetChildText(card, "StartDateTime"),
+                "Expiry=" + GetChildText(card, "ExpiryDateTime"),
+                "Serial=" + GetChildText(card, "CardSerialNumber"),
+                "Number=" + GetChildText(card, "CardNumber"),
+                "Numeric=" + GetChildText(card, "CardNumberNumeric"),
+                "Issue=" + GetChildText(card, "IssueNumber"),
+                "Data=" + GetChildText(card, "CardData")
+            };
+
+            XmlElement cardRef = FindChildRef(card, "CardType");
+            parts.Add("CardType=" + (cardRef == null
+                ? string.Empty
+                : cardRef.GetAttribute("PartitionID") + "/" + cardRef.GetAttribute("ID")));
+
+            XmlElement siteRef = FindChildRef(card, "Site");
+            parts.Add("Site=" + (siteRef == null
+                ? string.Empty
+                : siteRef.GetAttribute("PartitionID") + "/" + siteRef.GetAttribute("ID")));
+
+            XmlElement external = FindChildElement(card, "ExternalCredentials");
+            parts.Add("External=" + (external == null || external.ChildNodes.Count == 0
+                ? string.Empty
+                : external.OuterXml));
+
+            return string.Join("|", parts);
         }
 
         /// <summary>
