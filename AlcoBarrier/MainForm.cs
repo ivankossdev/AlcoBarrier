@@ -396,7 +396,15 @@ namespace AlcoBarrier
             if (rows[0] != null && rows[1] != null && rows[2] != null)
             {
                 AddRowToGrid(rows);
-                await Task.Run(() => logUsersStore.WriteRow(rows), token);
+
+                string memAddr = MyJson.GetMemAddr(result);
+                bool inserted = await Task.Run(
+                    () => logUsersStore.WriteRow(rows, memAddr), token);
+
+                if (!inserted && !string.IsNullOrEmpty(memAddr))
+                {
+                    Logger.Info($"loguser: запись MemAddr={memAddr} уже есть, дубль не записан");
+                }
 
                 // ИЗМЕНЕНО (пункт 4): «карта не передана» и «карта неизвестна» —
                 // разные ситуации.

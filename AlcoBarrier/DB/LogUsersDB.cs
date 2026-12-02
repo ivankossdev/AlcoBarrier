@@ -1,6 +1,8 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
+using Microsoft.Data.Sqlite;
 
 namespace AlcoBarrier
 {
@@ -19,28 +21,62 @@ namespace AlcoBarrier
                 $"time TEXT NOT NULL, " +
                 $"promille TEXT NOT NULL, " +
                 $"user TEXT," +
-                $"cardnum TEXT NOT NULL);";
+                $"cardnum TEXT NOT NULL, " +
+                $"memaddr TEXT);";
             Write(SqlCommand);
+
+            EnsureMemAddrColumn();
 
             Write("CREATE INDEX IF NOT EXISTS idx_loguser_date ON loguser(date);");
             Write("CREATE INDEX IF NOT EXISTS idx_loguser_cardnum ON loguser(cardnum);");
 
+            // MemAddr — стабильный адрес записи в памяти устройства. Уникальный
+            // индекс делает повторную обработку идемпотентной. NULL (старые
+            // записи) не участвует в уникальности.
+            Write("CREATE UNIQUE INDEX IF NOT EXISTS ux_loguser_memaddr " +
+                  "ON loguser(memaddr) WHERE memaddr IS NOT NULL;");
+
             return $"База данных {NameDataBase} создана \n";
         }
 
-        public void WriteRow(string[] rows)
+        private void EnsureMemAddrColumn()
+        {
+            List<string[]> columns = ReadListArray("PRAGMA table_info(loguser);");
+            foreach (string[] column in columns)
+            {
+                if (column.Length > 1 &&
+                    string.Equals(column[1], "memaddr", StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+            }
+
+            Write("ALTER TABLE loguser ADD COLUMN memaddr TEXT;");
+            Logger.Info("loguser: добавлена колонка memaddr");
+        }
+
+        /// <summary>
+        /// Пишет замер. Возвращает false, если запись с таким MemAddr уже есть
+        /// (повторная обработка после сбоя чекпоинта).
+        /// </summary>
+        public bool WriteRow(string[] rows, string memaddr = null)
         {
             // ИЗМЕНЕНО (пункт 4): замер может прийти без кода карты (устройство не передало
             // Wiegand-код). Колонка cardnum объявлена NOT NULL, поэтому, как и раньше,
             // для таких записей сохраняем "0".
-            Write(
-                "INSERT INTO loguser (date, time, promille, user, cardnum) " +
-                "VALUES (@date, @time, @promille, @user, @cardnum)",
+            string addr = string.IsNullOrWhiteSpace(memaddr) ? null : memaddr.Trim();
+
+            int affected = WriteCount(
+                "INSERT OR IGNORE INTO loguser (date, time, promille, user, cardnum, memaddr) " +
+                "VALUES (@date, @time, @promille, @user, @cardnum, @memaddr)",
                 ("@date", rows[0]),
                 ("@time", rows[1]),
                 ("@promille", rows[2]),
                 ("@user", rows[3]),
-                ("@cardnum", rows[4] ?? "0"));
+                ("@cardnum", rows[4] ?? "0"),
+                ("@memaddr", addr));
+
+            return affected > 0;
         }
 
         /// <summary>
@@ -59,6 +95,50 @@ namespace AlcoBarrier
                 return 0;
 
             return int.Parse(res[0], CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>
+        /// Разовая очистка дублей, накопленных до появления memaddr.
+        /// Трогает только строки с memaddr IS NULL и делает резервную копию базы.
+        /// </summary>
+        public int DedupeLegacyRows()
+        {
+            string[] count = Read(
+                "SELECT COALESCE(SUM(c - 1), 0) FROM (" +
+                "SELECT COUNT(*) c FROM loguser WHERE memaddr IS NULL " +
+                "GROUP BY date, time, promille, user, cardnum HAVING c > 1);");
+
+            int duplicates = 0;
+            if (count != null && count[0] != null)
+                int.TryParse(count[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out duplicates);
+
+            if (duplicates <= 0)
+                return 0;
+
+            string databasePath = System.IO.Path.Combine(Path, NameDataBase + ".db");
+            string backupPath = System.IO.Path.Combine(Path,
+                NameDataBase + ".backup-" + DateTime.Now.ToString("yyyyMMddHHmmss", CultureInfo.InvariantCulture) + ".db");
+
+            try
+            {
+                Checkpoint();
+                SqliteConnection.ClearAllPools();
+                File.Copy(databasePath, backupPath, true);
+
+                Write(
+                    "DELETE FROM loguser WHERE memaddr IS NULL AND id NOT IN (" +
+                    "SELECT MIN(id) FROM loguser WHERE memaddr IS NULL " +
+                    "GROUP BY date, time, promille, user, cardnum);");
+
+                Logger.Info($"loguser: удалено старых дублей {duplicates}, " +
+                            $"резервная копия {System.IO.Path.GetFileName(backupPath)}");
+                return duplicates;
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("loguser: не удалось удалить старые дубли", ex);
+                return 0;
+            }
         }
 
         /// <summary>Сбрасывает WAL в основной файл перед перемещением базы.</summary>

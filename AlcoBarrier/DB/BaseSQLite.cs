@@ -73,6 +73,18 @@ namespace AlcoBarrier
             }
         }
 
+        /// <summary>Выполняет INSERT/UPDATE/DELETE и возвращает число затронутых строк.</summary>
+        protected int WriteCount(string sqlCommand, params (string Name, object Value)[] parameters)
+        {
+            using (var connection = GetConnection())
+            {
+                using (var command = BuildCommand(connection, sqlCommand, parameters))
+                {
+                    return command.ExecuteNonQuery();
+                }
+            }
+        }
+
         protected string[] Read(string sqlCommand)
         {
             string[] result = null;

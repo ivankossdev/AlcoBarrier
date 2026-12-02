@@ -41,14 +41,14 @@ namespace AlcoBarrier
             }
         }
 
-        public void WriteRow(string[] rows)
+        public bool WriteRow(string[] rows, string memaddr = null)
         {
             lock (_lock)
             {
                 // Проверка на каждом замере: приложение может работать без перезапуска
                 // несколько месяцев, база должна переключиться сама.
                 EnsureCurrentMonth();
-                _current.WriteRow(rows);
+                return _current.WriteRow(rows, memaddr);
             }
         }
 
@@ -60,6 +60,7 @@ namespace AlcoBarrier
 
             var database = new LogUsersDB(BaseName + "-" + month) { Path = _dataPath };
             database.CreateDB();
+            database.DedupeLegacyRows();
 
             _current = database;
             _currentMonth = month;

@@ -61,6 +61,7 @@ internal static class XmlParserHarness
         DeviceEventTests();
         AmbiguityTests();
         AlcoClockTests();
+        LogUserIdempotencyTests();
         SettingsTests();
         LogRetentionTests();
         LogRotationTests();
@@ -741,6 +742,36 @@ internal static class XmlParserHarness
             !AlcoClockSync.IsSetTimeSuccess("{\"Result\":\"Error\"}"));
     }
 
+    private static void LogUserIdempotencyTests()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "alcobarrier-log-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+
+        try
+        {
+            var log = new LogUsersDB("loguser-test") { Path = dir };
+            log.CreateDB();
+
+            string[] row = { "2026-12-02", "13:00:00", "0.10 мг/л", "Тест", "40452" };
+
+            Check("48. loguser: первая запись вставлена", log.WriteRow(row, "100"));
+            Check("48a. loguser: дубль MemAddr не вставляется", !log.WriteRow(row, "100"));
+            Check("48b. loguser: после дубля одна строка", log.CountRows() == 1);
+            Check("48c. loguser: другой MemAddr вставляется",
+                log.WriteRow(row, "101") && log.CountRows() == 2);
+            Check("48d. loguser: записи без MemAddr не блокируются уникальностью",
+                log.WriteRow(row) && log.WriteRow(row) && log.CountRows() == 4);
+            Check("48f. loguser: старые дубли удаляются, новые с MemAddr остаются",
+                log.DedupeLegacyRows() == 1 && log.CountRows() == 3);
+            Check("48e. MemAddr извлекается из getLog",
+                MyJson.GetMemAddr("{\"Records\":[{\"MemAddr\":16610}]}") == "16610");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
     private static void SettingsTests()
     {
         string dir = Path.Combine(Path.GetTempPath(), "alcobarrier-settings-" + Guid.NewGuid().ToString("N"));
@@ -864,7 +895,8 @@ internal static class XmlParserHarness
 
             write.Invoke(store, new object[]
             {
-                new[] { currentMonth + "-02", "12:00:00", "0.00 мг/л", "Пётр", "2222" }
+                new[] { currentMonth + "-02", "12:00:00", "0.00 мг/л", "Пётр", "2222" },
+                "200"
             });
 
             Check("28c. новый замер пишется в текущий месяц",

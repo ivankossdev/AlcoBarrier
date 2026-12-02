@@ -64,6 +64,20 @@ namespace AlcoBarrier
         /// ИЗМЕНЕНО (P1): aboveThreshold = true только для кода 5 («результат выше порога»);
         /// блокировка карты выполняется только для таких замеров, код 4 — просто в журнал.
         /// </summary>
+        /// <summary>MemAddr записи getLog — стабильный ключ идемпотентности loguser.</summary>
+        public static string GetMemAddr(string jsonString)
+        {
+            try
+            {
+                JsonNode node = JsonNode.Parse(jsonString);
+                return node?["Records"]?[0]?["MemAddr"]?.ToString();
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         public string[] GetArrayResult(string jsonString, out bool aboveThreshold)
         {
             aboveThreshold = false;
