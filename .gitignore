@@ -6,3 +6,4 @@ obj/
 
 # NuGet restore по каталогу решения; сборка использует AlcoBarrier\packages
 /packages/
+/AlcoBarrier/packages/

@@ -1,0 +1,23 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup NuGet
+        uses: NuGet/setup-nuget@v2
+
+      - name: Restore packages
+        run: nuget restore AlcoBarrier.sln
+
+      - name: Build and run harness
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-xml-parser-tests.ps1

@@ -260,10 +260,12 @@ U20648-20261202-143502-456-unblock.xml
 
 ## Сборка
 
-Требования: Visual Studio 2022 (или Build Tools) с .NET Framework 4.8, NuGet-пакеты
-восстанавливаются в `AlcoBarrier\packages` (папка проекта).
+Требования: Visual Studio 2022 (или Build Tools) с .NET Framework 4.8.
+NuGet-пакеты восстанавливаются в корневой `packages` (папка в `.gitignore`,
+в репозитории не хранятся):
 
 ```powershell
+nuget restore AlcoBarrier.sln
 msbuild AlcoBarrier.sln /t:Rebuild /p:Configuration=Debug
 ```
 
