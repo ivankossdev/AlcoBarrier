@@ -40,6 +40,8 @@ namespace AlcoBarrier
         // Интервал берётся из settings.db (SyncMinutes), см. SettingsDB.GetSyncMinutes.
         private readonly System.Windows.Forms.Timer _syncTimer = new System.Windows.Forms.Timer();
         private readonly System.Windows.Forms.Timer _logRetentionTimer = new System.Windows.Forms.Timer();
+        private readonly System.Windows.Forms.Timer _clockSyncTimer = new System.Windows.Forms.Timer();
+        private int _clockSyncBusy;
         private int _syncBusy;
         private int _syncMinutes;
         private int _gridRowsLimit = SettingsDB.DefaultGridRowsLimit;
@@ -177,6 +179,7 @@ namespace AlcoBarrier
                 // ИЗМЕНЕНО (P0.5): после стартовой синхронизации включаем периодическую.
                 StartSyncTimer(_syncMinutes);
                 StartPolling(token);
+                StartClockSync(token);
             }
         }
 
@@ -272,6 +275,105 @@ namespace AlcoBarrier
         /// Запускает опрос устройства с чекпоинтом, повторами getLog и догонкой
         /// пропущенных записей (P2.5).
         /// </summary>
+        /// <summary>
+        /// Синхронизирует часы алкотестера по API (getTime/setTime) при старте и раз в сутки.
+        /// </summary>
+        private void StartClockSync(CancellationToken token)
+        {
+            _ = SyncAlcoClockAsync(token);
+
+            _clockSyncTimer.Interval = (int)TimeSpan.FromHours(24).TotalMilliseconds;
+            _clockSyncTimer.Tick += ClockSyncTimer_Tick;
+            _clockSyncTimer.Start();
+        }
+
+        private async void ClockSyncTimer_Tick(object sender, EventArgs e)
+        {
+            try
+            {
+                await SyncAlcoClockAsync(_cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("ClockSyncTimer error", ex);
+            }
+        }
+
+        private async Task SyncAlcoClockAsync(CancellationToken token)
+        {
+            if (Interlocked.Exchange(ref _clockSyncBusy, 1) != 0)
+                return;
+
+            try
+            {
+                if (!_settingsDb.GetSyncDeviceClock())
+                {
+                    Logger.Info("Часы устройства: синхронизация отключена настройкой");
+                    return;
+                }
+
+                token.ThrowIfCancellationRequested();
+
+                string stat = await AlcoReader.GetRequestCmd(AlcoClockSync.BuildGetStatCommand(), token);
+                if (string.IsNullOrEmpty(stat) || stat.StartsWith("Message :", StringComparison.Ordinal))
+                {
+                    Logger.Warning($"Часы устройства: не удалось получить статус: " +
+                                   $"{RequestAlcoReader.Snippet(stat)}");
+                    return;
+                }
+
+                if (!AlcoClockSync.IsDeviceIdle(stat))
+                {
+                    Logger.Info("Часы устройства: устройство не в режиме ожидания, синхронизация пропущена");
+                    return;
+                }
+
+                string timeJson = await AlcoReader.GetRequestCmd(AlcoClockSync.BuildGetTimeCommand(), token);
+                if (!AlcoClockSync.TryParseDeviceTime(timeJson, out DateTime deviceTime, out string parseError))
+                {
+                    Logger.Warning($"Часы устройства: {parseError}");
+                    return;
+                }
+
+                DateTime pcTime = DateTime.Now;
+                if (!AlcoClockSync.IsDriftSignificant(deviceTime, pcTime, out TimeSpan drift))
+                {
+                    Logger.Info($"Часы устройства: расхождение {AlcoClockSync.FormatDrift(drift)}, в норме");
+                    return;
+                }
+
+                Logger.Info($"Часы устройства: расхождение {AlcoClockSync.FormatDrift(drift)}, " +
+                            "синхронизация...");
+
+                string setResult = await AlcoReader.GetRequestCmd(
+                    AlcoClockSync.BuildSetTimeCommand(pcTime), token);
+
+                if (!AlcoClockSync.IsSetTimeSuccess(setResult))
+                {
+                    Logger.Warning($"Часы устройства: не удалось установить время: " +
+                                   $"{RequestAlcoReader.Snippet(setResult)}");
+                    return;
+                }
+
+                Logger.Info("Часы устройства синхронизированы");
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Часы устройства: ошибка синхронизации: {ex.Message}");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _clockSyncBusy, 0);
+            }
+        }
+
         private void StartPolling(CancellationToken token)
         {
             var polling = new AlcoPollingService(
@@ -806,6 +908,8 @@ namespace AlcoBarrier
             _syncTimer.Dispose();
             _logRetentionTimer.Stop();
             _logRetentionTimer.Dispose();
+            _clockSyncTimer.Stop();
+            _clockSyncTimer.Dispose();
 
             if (_notifyIcon != null)
             {

@@ -60,6 +60,7 @@ internal static class XmlParserHarness
         MeasurementTests();
         DeviceEventTests();
         AmbiguityTests();
+        AlcoClockTests();
         SettingsTests();
         LogRetentionTests();
         LogRotationTests();
@@ -704,6 +705,42 @@ internal static class XmlParserHarness
         return (bool)_isPositiveMeasurement.Invoke(null, new object[] { formattedValue });
     }
 
+    private static void AlcoClockTests()
+    {
+        string command = AlcoClockSync.BuildSetTimeCommand(new DateTime(2026, 12, 2, 13, 45, 37));
+        Check("47. setTime: дата и компоненты времени",
+            command.Contains("\"Date\":\"2026-12-02\"") &&
+            command.Contains("\"Hours\":13") &&
+            command.Contains("\"Minutes\":45") &&
+            command.Contains("\"Seconds\":37"),
+            command);
+
+        const string timeJson =
+            "{\"Date\":\"2026-12-02\",\"Time\":\"14:15\",\"Year\":\"2026\",\"Month\":\"12\"," +
+            "\"Day\":\"02\",\"Hours\":\"14\",\"Minutes\":\"15\",\"Seconds\":\"56\"}";
+        bool parsed = AlcoClockSync.TryParseDeviceTime(timeJson, out DateTime deviceTime, out string parseError);
+        Check("47a. getTime разбирается", parsed && deviceTime == new DateTime(2026, 12, 2, 14, 15, 56),
+            parseError);
+
+        bool significant = AlcoClockSync.IsDriftSignificant(
+            new DateTime(2026, 12, 2, 14, 15, 0), new DateTime(2026, 12, 2, 13, 45, 0), out TimeSpan drift);
+        Check("47b. расхождение 30 минут значимо",
+            significant && Math.Abs(drift.TotalMinutes - 30) < 1 && AlcoClockSync.FormatDrift(drift).Contains("30"),
+            AlcoClockSync.FormatDrift(drift));
+
+        Check("47c. расхождение 30 секунд не значимо",
+            !AlcoClockSync.IsDriftSignificant(
+                new DateTime(2026, 12, 2, 13, 45, 30), new DateTime(2026, 12, 2, 13, 45, 0), out _));
+
+        Check("47d. режим ожидания определяется",
+            AlcoClockSync.IsDeviceIdle("{\"AnalyzerStat\":{\"Code\":4}}") &&
+            !AlcoClockSync.IsDeviceIdle("{\"AnalyzerStat\":{\"Code\":1}}"));
+
+        Check("47e. ответ setTime проверяется",
+            AlcoClockSync.IsSetTimeSuccess("{\"Result\":\"Ok\"}") &&
+            !AlcoClockSync.IsSetTimeSuccess("{\"Result\":\"Error\"}"));
+    }
+
     private static void SettingsTests()
     {
         string dir = Path.Combine(Path.GetTempPath(), "alcobarrier-settings-" + Guid.NewGuid().ToString("N"));
@@ -728,12 +765,13 @@ internal static class XmlParserHarness
             Check("26c. миграция: Autostart включён", settings.GetAutostart());
             Check("26d. чекпоинт устройства пуст по умолчанию", settings.GetAlcoLastRecord() == string.Empty);
             Check("26f. срок хранения логов по умолчанию 30", settings.GetLogRetentionDays() == 30);
+            Check("26g. синхронизация часов включена по умолчанию", settings.GetSyncDeviceClock());
 
             settings.SetAlcoLastRecord("16530");
             Check("26e. чекпоинт устройства сохраняется", settings.GetAlcoLastRecord() == "16530");
 
             settings.ReWriteSettingsInner(settings.InnerTable, "10.0.0.1", "auth", "key", "1", "30",
-                "5", dir, "25", "0", "7");
+                "5", dir, "25", "0", "7", "0");
             settings.ReWriteSettingsAlco(settings.AlcoTable, "10.0.0.2");
 
             Check("27. настройки сохраняются и читаются",
@@ -746,6 +784,7 @@ internal static class XmlParserHarness
                 settings.GetAlcoLastRecord() == "16530");
 
             Check("27c. срок хранения логов сохраняется", settings.GetLogRetentionDays() == 7);
+            Check("27d. отключение синхронизации часов сохраняется", !settings.GetSyncDeviceClock());
 
             string[] inner = settings.GetSettingString(settings.InnerTable);
             Check("27a. IP и ключи сохраняются",

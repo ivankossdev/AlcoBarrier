@@ -28,6 +28,11 @@ namespace AlcoBarrier
             Text = "Запускать при входе в систему",
             AutoSize = true
         };
+        private readonly CheckBox _syncDeviceClock = new CheckBox
+        {
+            Text = "Синхронизировать время алкотестера",
+            AutoSize = true
+        };
 
         public SettingsForm(SettingsDB settings)
         {
@@ -46,7 +51,7 @@ namespace AlcoBarrier
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterParent;
             AutoScaleMode = AutoScaleMode.Font;
-            ClientSize = new Size(620, 400);
+            ClientSize = new Size(620, 430);
 
             var table = new TableLayoutPanel
             {
@@ -66,6 +71,7 @@ namespace AlcoBarrier
             AddRow(table, "Строк в таблице замеров:", _gridRows);
             AddRow(table, "Хранить логи, дней (0 — не удалять):", _logRetentionDays);
             AddRow(table, "Каталог данных (пусто — по умолчанию):", _dataPath);
+            AddRow(table, string.Empty, _syncDeviceClock);
             AddRow(table, string.Empty, _autostart);
 
             var hint = new Label
@@ -135,6 +141,7 @@ namespace AlcoBarrier
             _gridRows.Text = _settings.GetGridRowsLimit().ToString(CultureInfo.InvariantCulture);
             _logRetentionDays.Text = _settings.GetLogRetentionDays().ToString(CultureInfo.InvariantCulture);
             _dataPath.Text = _settings.GetDataPath();
+            _syncDeviceClock.Checked = _settings.GetSyncDeviceClock();
             _autostart.Checked = _settings.GetAutostart();
         }
 
@@ -186,7 +193,8 @@ namespace AlcoBarrier
                     dataPath,
                     gridRows.ToString(CultureInfo.InvariantCulture),
                     _autostart.Checked ? "1" : "0",
-                    logRetentionDays.ToString(CultureInfo.InvariantCulture));
+                    logRetentionDays.ToString(CultureInfo.InvariantCulture),
+                    _syncDeviceClock.Checked ? "1" : "0");
 
                 _settings.ReWriteSettingsAlco(_settings.AlcoTable, ipAlco);
 
