@@ -23,6 +23,7 @@ internal static class XmlParserHarness
     private static MethodInfo _getNextPageUrl;
     private static MethodInfo _buildCardUpdate;
     private static MethodInfo _cardSnapshot;
+    private static MethodInfo _isZeroMeasurement;
 
     private static int Main()
     {
@@ -38,8 +39,11 @@ internal static class XmlParserHarness
         _buildCardUpdate = parser.GetMethod("TryBuildCardStateUpdate", flags);
         _cardSnapshot = parser.GetMethod("TryGetCardSnapshot", flags);
 
+        Type mainForm = assembly.GetType("AlcoBarrier.MainForm", true);
+        _isZeroMeasurement = mainForm.GetMethod("IsZeroMeasurement", flags);
+
         if (_parseCards == null || _elementText == null || _getNextPageUrl == null ||
-            _buildCardUpdate == null || _cardSnapshot == null)
+            _buildCardUpdate == null || _cardSnapshot == null || _isZeroMeasurement == null)
         {
             Console.WriteLine("Не найдены методы InnerageXmlParser — харнесс не соответствует сборке.");
             return 99;
@@ -546,6 +550,11 @@ internal static class XmlParserHarness
         string missing = myJson.GetCountMessage("{\"QTY\":1}", out string missingError);
         Check("25c. GetCountMessage: нет LastRecord отдаёт причину",
             missing == "" && !string.IsNullOrEmpty(missingError), missingError);
+
+        Check("25d. нулевой замер распознаётся",
+            IsZero("0.00 мг/л") && IsZero("0 мг/л") && IsZero("0,00 мг/л"));
+        Check("25e. ненулевой замер не считается нулевым",
+            !IsZero("0.01 мг/л") && !IsZero("1.20 мг/л") && !IsZero(""));
     }
 
     private static void DeviceEventTests()
@@ -676,6 +685,11 @@ internal static class XmlParserHarness
         {
             try { Directory.Delete(dir, true); } catch { }
         }
+    }
+
+    private static bool IsZero(string formattedValue)
+    {
+        return (bool)_isZeroMeasurement.Invoke(null, new object[] { formattedValue });
     }
 
     private static void SettingsTests()

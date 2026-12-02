@@ -328,12 +328,65 @@ namespace AlcoBarrier
                         Logger.Warning($"Unknown card: {rows[4]} (logged to loguser, no block)");
                     }
                 }
+                else if (IsZeroMeasurement(rows[2]))
+                {
+                    string[] data = await Task.Run(() => emploeyesDB.GetUserParam(rows[4]), token);
+                    if (data != null)
+                    {
+                        // Замер 0.00: снимаем блокировку с карты текущего замера
+                        // и удаляем её ожидающие события, чтобы таймер не заблокировал снова.
+                        int removed = await CancelEventsForCardAsync(data, token);
+                        if (removed > 0)
+                        {
+                            Logger.Info($"Замер 0.00: у карты {data[2]} удалено событий: {removed}");
+                        }
+
+                        await requestInner.BlockedUser(false,
+                            data[0], data[2], data[3], token);
+                    }
+                    else
+                    {
+                        Logger.Warning($"Unknown card: {rows[4]} (zero, no unblock)");
+                    }
+                }
             }
             else
             {
                 // ДОБАВЛЕНО (P2.4): служебные события 9/10 — только строка в логе.
                 LogDeviceEvent(result);
             }
+        }
+
+        private static bool IsZeroMeasurement(string formattedValue)
+        {
+            if (string.IsNullOrWhiteSpace(formattedValue))
+                return false;
+
+            int space = formattedValue.IndexOf(' ');
+            string number = space > 0 ? formattedValue.Substring(0, space) : formattedValue;
+            number = number.Replace(',', '.');
+
+            return decimal.TryParse(number, NumberStyles.Float, CultureInfo.InvariantCulture,
+                       out decimal value) && value == 0m;
+        }
+
+        private async Task<int> CancelEventsForCardAsync(string[] data, CancellationToken token)
+        {
+            return await RunEventsAsync(() =>
+            {
+                int removed = 0;
+                foreach (string[] row in events.ReadEventList())
+                {
+                    if (string.Equals(row[1], data[1], StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(row[2], data[2], StringComparison.OrdinalIgnoreCase))
+                    {
+                        events.DeleteString(row[0]);
+                        removed++;
+                    }
+                }
+
+                return removed;
+            }, token);
         }
 
         private void AddRowToGrid(string[] rows)
