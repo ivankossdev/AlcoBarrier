@@ -27,6 +27,7 @@ namespace AlcoBarrier
 
             MigrateLegacyDatabase();
             EnsureCurrentMonth();
+            DedupeMonthlyArchives();
         }
 
         /// <summary>Имя активного файла (loguser-YYYY-MM.db).</summary>
@@ -66,6 +67,38 @@ namespace AlcoBarrier
             _currentMonth = month;
 
             Logger.Info($"loguser: активная база {BaseName}-{month}.db");
+        }
+
+        /// <summary>
+        /// Разовая очистка дублей в старых месячных архивах. Сами архивы не удаляются:
+        /// это журнал замеров. Перед удалением каждого файла создаётся резервная копия.
+        /// </summary>
+        private void DedupeMonthlyArchives()
+        {
+            try
+            {
+                foreach (string file in Directory.GetFiles(_dataPath, BaseName + "-????-??.db"))
+                {
+                    string name = Path.GetFileNameWithoutExtension(file);
+                    if (string.Equals(name, BaseName + "-" + _currentMonth, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    try
+                    {
+                        var archive = new LogUsersDB(name) { Path = _dataPath };
+                        archive.CreateDB();
+                        archive.DedupeLegacyRows();
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Error($"loguser: не удалось проверить архив {name}", ex);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("loguser: не удалось проверить месячные архивы", ex);
+            }
         }
 
         /// <summary>
