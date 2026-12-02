@@ -19,8 +19,6 @@ namespace AlcoBarrier
         private readonly TextBox _auth = new TextBox { UseSystemPasswordChar = true };
         private readonly TextBox _key = new TextBox { UseSystemPasswordChar = true };
         private readonly TextBox _ipAlco = new TextBox();
-        private readonly TextBox _blockHour = new TextBox();
-        private readonly TextBox _blockMinute = new TextBox();
         private readonly TextBox _syncMinutes = new TextBox();
         private readonly TextBox _gridRows = new TextBox();
         private readonly TextBox _logRetentionDays = new TextBox();
@@ -48,7 +46,7 @@ namespace AlcoBarrier
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterParent;
             AutoScaleMode = AutoScaleMode.Font;
-            ClientSize = new Size(620, 460);
+            ClientSize = new Size(620, 400);
 
             var table = new TableLayoutPanel
             {
@@ -64,8 +62,6 @@ namespace AlcoBarrier
             AddRow(table, "Authorization:", _auth);
             AddRow(table, "API-KEY:", _key);
             AddRow(table, "IP алкотестера:", _ipAlco);
-            AddRow(table, "Блокировка: часы:", _blockHour);
-            AddRow(table, "Блокировка: минуты:", _blockMinute);
             AddRow(table, "Синхронизация, минуты (0 — только при старте):", _syncMinutes);
             AddRow(table, "Строк в таблице замеров:", _gridRows);
             AddRow(table, "Хранить логи, дней (0 — не удалять):", _logRetentionDays);
@@ -130,8 +126,6 @@ namespace AlcoBarrier
                 _ipInner.Text = inner[0] ?? string.Empty;
                 _auth.Text = inner.Length > 1 ? inner[1] ?? string.Empty : string.Empty;
                 _key.Text = inner.Length > 2 ? inner[2] ?? string.Empty : string.Empty;
-                _blockHour.Text = inner.Length > 3 ? inner[3] ?? "0" : "0";
-                _blockMinute.Text = inner.Length > 4 ? inner[4] ?? "5" : "5";
             }
 
             string[] alco = _settings.GetSettingString(_settings.AlcoTable);
@@ -160,8 +154,6 @@ namespace AlcoBarrier
                 return;
             }
 
-            if (!TryReadInt(_blockHour.Text, 0, 168, "часы блокировки", out int blockHour)) return;
-            if (!TryReadInt(_blockMinute.Text, 0, 59, "минуты блокировки", out int blockMinute)) return;
             if (!TryReadInt(_syncMinutes.Text, 0, 1440, "интервал синхронизации", out int syncMinutes)) return;
             if (!TryReadInt(_gridRows.Text, 1, 10000, "строк в таблице", out int gridRows)) return;
             if (!TryReadInt(_logRetentionDays.Text, 0, 3650, "хранение логов", out int logRetentionDays)) return;
@@ -188,8 +180,8 @@ namespace AlcoBarrier
                     ipInner,
                     _auth.Text.Trim(),
                     _key.Text.Trim(),
-                    blockHour.ToString(CultureInfo.InvariantCulture),
-                    blockMinute.ToString(CultureInfo.InvariantCulture),
+                    "0",
+                    "0",
                     syncMinutes.ToString(CultureInfo.InvariantCulture),
                     dataPath,
                     gridRows.ToString(CultureInfo.InvariantCulture),

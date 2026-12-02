@@ -24,6 +24,7 @@ internal static class XmlParserHarness
     private static MethodInfo _buildCardUpdate;
     private static MethodInfo _cardSnapshot;
     private static MethodInfo _isZeroMeasurement;
+    private static MethodInfo _isPositiveMeasurement;
 
     private static int Main()
     {
@@ -41,9 +42,11 @@ internal static class XmlParserHarness
 
         Type mainForm = assembly.GetType("AlcoBarrier.MainForm", true);
         _isZeroMeasurement = mainForm.GetMethod("IsZeroMeasurement", flags);
+        _isPositiveMeasurement = mainForm.GetMethod("IsPositiveMeasurement", flags);
 
         if (_parseCards == null || _elementText == null || _getNextPageUrl == null ||
-            _buildCardUpdate == null || _cardSnapshot == null || _isZeroMeasurement == null)
+            _buildCardUpdate == null || _cardSnapshot == null || _isZeroMeasurement == null ||
+            _isPositiveMeasurement == null)
         {
             Console.WriteLine("Не найдены методы InnerageXmlParser — харнесс не соответствует сборке.");
             return 99;
@@ -555,6 +558,10 @@ internal static class XmlParserHarness
             IsZero("0.00 мг/л") && IsZero("0 мг/л") && IsZero("0,00 мг/л"));
         Check("25e. ненулевой замер не считается нулевым",
             !IsZero("0.01 мг/л") && !IsZero("1.20 мг/л") && !IsZero(""));
+        Check("25f. положительный замер распознаётся",
+            IsPositive("0.01 мг/л") && IsPositive("0.08 мг/л") && IsPositive("1.20 мг/л"));
+        Check("25g. ноль не считается положительным",
+            !IsPositive("0.00 мг/л") && !IsPositive("0 мг/л") && !IsPositive(""));
     }
 
     private static void DeviceEventTests()
@@ -690,6 +697,11 @@ internal static class XmlParserHarness
     private static bool IsZero(string formattedValue)
     {
         return (bool)_isZeroMeasurement.Invoke(null, new object[] { formattedValue });
+    }
+
+    private static bool IsPositive(string formattedValue)
+    {
+        return (bool)_isPositiveMeasurement.Invoke(null, new object[] { formattedValue });
     }
 
     private static void SettingsTests()

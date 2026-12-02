@@ -295,12 +295,5 @@ namespace AlcoBarrier
                 $"UPDATE {Table} SET IpAddress = @ip WHERE id = 1",
                 ("@ip", IpAddressAlco));
         }
-
-        public string[] GetSettingsTime(string Table)
-        {
-            ValidateTable(Table);
-            SqlCommand = $"SELECT BlockHour, BlockMinute FROM {Table};";
-            return Read(SqlCommand);
-        }
     }
 }

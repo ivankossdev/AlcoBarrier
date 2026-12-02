@@ -109,8 +109,7 @@ namespace AlcoBarrier
         MyJson myJson;
         RequestInner requestInner;
         RequestAlcoReader AlcoReader;
-        string SetHour = string.Empty;
-        string SetMinute = string.Empty;
+        // ИЗМЕНЕНО: блокировка мгновенная, BlockHour/BlockMinute больше не используются.
 
         private void InitClass()
         {
@@ -131,9 +130,7 @@ namespace AlcoBarrier
             // а не в текущем рабочем каталоге процесса.
             myJson = new MyJson(DataDirectory.DataPath);
 
-            string[] HourMin = setDb.GetSettingsTime(setDb.InnerTable);
-            SetHour = HourMin[0];
-            SetMinute = HourMin[1];
+            // ИЗМЕНЕНО: блокировка теперь мгновенная, BlockHour/BlockMinute не используются.
 
             // ИЗМЕНЕНО (P0.5): интервал периодической синхронизации.
             _syncMinutes = setDb.GetSyncMinutes();
@@ -290,13 +287,9 @@ namespace AlcoBarrier
         /// <summary>Обработка одной записи getLog (замер или служебное событие).</summary>
         private async Task ProcessRecordAsync(string result, CancellationToken token)
         {
-            bool aboveThreshold = false;
-            string[] rows = await Task.Run(() =>
-            {
-                string[] parsed = myJson.GetArrayResult(result, out bool above);
-                aboveThreshold = above;
-                return parsed;
-            }, token);
+            string[] rows = await Task.Run(
+                () => myJson.GetArrayResult(result, out _),
+                token);
 
             if (rows[0] != null && rows[1] != null && rows[2] != null)
             {
@@ -309,23 +302,39 @@ namespace AlcoBarrier
                 {
                     LogCardNotReported();
                 }
-                else if (aboveThreshold)
+                else if (IsPositiveMeasurement(rows[2]))
                 {
                     string[] data = await Task.Run(() => emploeyesDB.GetUserParam(rows[4]), token);
                     if (data != null)
                     {
-                        await RunEventsAsync(
-                            () => events.WriteEvent(data, CreateBlockTime(SetHour, SetMinute)),
-                            token);
-
-                        // ИЗМЕНЕНО: после положительного замера разблокируется только
-                        // карта текущего замера, а не все ожидающие события.
-                        await requestInner.BlockedUser(false,
+                        // ИЗМЕНЕНО: любой результат больше 0.00 блокирует карту сразу,
+                        // без ожидания blockdate.
+                        bool blocked = await requestInner.BlockedUser(true,
                             data[0], data[2], data[3], token);
+
+                        if (blocked)
+                        {
+                            int removed = await CancelEventsForCardAsync(data, token);
+                            if (removed > 0)
+                            {
+                                Logger.Info($"Мгновенная блокировка: у карты {data[2]} " +
+                                            $"удалено ожидающих событий: {removed}");
+                            }
+                        }
+                        else
+                        {
+                            // Не удалось заблокировать сразу — оставляем задачу таймеру
+                            // для повтора с backoff.
+                            await RunEventsAsync(
+                                () => events.WriteEvent(data, DateTime.Now),
+                                token);
+                            Logger.Warning($"Мгновенная блокировка карты {data[2]} не удалась, " +
+                                           "задача оставлена для повтора");
+                        }
                     }
                     else
                     {
-                        Logger.Warning($"Unknown card: {rows[4]} (logged to loguser, no block)");
+                        Logger.Warning($"Unknown card: {rows[4]} (positive, no block)");
                     }
                 }
                 else if (IsZeroMeasurement(rows[2]))
@@ -359,6 +368,17 @@ namespace AlcoBarrier
 
         private static bool IsZeroMeasurement(string formattedValue)
         {
+            return TryGetPromille(formattedValue, out decimal value) && value == 0m;
+        }
+
+        private static bool IsPositiveMeasurement(string formattedValue)
+        {
+            return TryGetPromille(formattedValue, out decimal value) && value > 0m;
+        }
+
+        private static bool TryGetPromille(string formattedValue, out decimal value)
+        {
+            value = 0m;
             if (string.IsNullOrWhiteSpace(formattedValue))
                 return false;
 
@@ -366,8 +386,7 @@ namespace AlcoBarrier
             string number = space > 0 ? formattedValue.Substring(0, space) : formattedValue;
             number = number.Replace(',', '.');
 
-            return decimal.TryParse(number, NumberStyles.Float, CultureInfo.InvariantCulture,
-                       out decimal value) && value == 0m;
+            return decimal.TryParse(number, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
         }
 
         private async Task<int> CancelEventsForCardAsync(string[] data, CancellationToken token)
@@ -458,13 +477,6 @@ namespace AlcoBarrier
 
             Logger.Info($"Устройство: событие {deviceEvent.Code} ({description}) " +
                         $"{deviceEvent.Date} {deviceEvent.Time}, {card}");
-        }
-
-        private DateTime CreateBlockTime(string H, string M)
-        {
-            int.TryParse(H, out int hours);
-            int.TryParse(M, out int minutes);
-            return DateTime.Now.AddHours(hours).AddMinutes(minutes);
         }
 
         // ИЗМЕНЕНО (пункт 5): SQLite синхронный, поэтому операции с events
@@ -742,15 +754,12 @@ namespace AlcoBarrier
         }
 
         /// <summary>
-        /// Перечитывает настройки после диалога: время блокировки, интервал синхронизации,
-        /// лимит строк и автозапуск применяются сразу; смена каталога данных — после перезапуска.
+        /// Перечитывает настройки после диалога: интервал синхронизации, лимит строк,
+        /// срок хранения логов и автозапуск применяются сразу; смена каталога данных —
+        /// после перезапуска.
         /// </summary>
         private void ReloadRuntimeSettings()
         {
-            string[] hourMin = _settingsDb.GetSettingsTime(_settingsDb.InnerTable);
-            SetHour = hourMin[0];
-            SetMinute = hourMin[1];
-
             _gridRowsLimit = _settingsDb.GetGridRowsLimit();
             Autostart.Apply(_settingsDb.GetAutostart());
 
@@ -770,7 +779,7 @@ namespace AlcoBarrier
                     "AlcoBarrier", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
 
-            Logger.Info($"Настройки применены: block={SetHour}ч {SetMinute}мин, sync={_syncMinutes}мин, " +
+            Logger.Info($"Настройки применены: sync={_syncMinutes}мин, " +
                         $"grid={_gridRowsLimit} строк");
         }
 
