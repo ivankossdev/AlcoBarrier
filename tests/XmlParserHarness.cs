@@ -62,6 +62,7 @@ internal static class XmlParserHarness
         AmbiguityTests();
         AlcoClockTests();
         LogUserIdempotencyTests();
+        EventsIdempotencyTests();
         SettingsTests();
         LogRetentionTests();
         LogRotationTests();
@@ -689,6 +690,13 @@ internal static class XmlParserHarness
                 employees.GetNameCard("40452") == null);
             Check("30i. неоднозначная карта: параметры не выдаются",
                 employees.GetUserParam("40452") == null);
+
+            string fullFirst = Convert.ToInt32("00159E04", 16).ToString(CultureInfo.InvariantCulture);
+            string fullSecond = Convert.ToInt32("00259E04", 16).ToString(CultureInfo.InvariantCulture);
+            Check("30j. полный код различает первую карту",
+                employees.GetNameCard(fullFirst) == "Первый");
+            Check("30k. полный код различает вторую карту",
+                employees.GetNameCard(fullSecond) == "Второй");
         }
         finally
         {
@@ -765,6 +773,38 @@ internal static class XmlParserHarness
                 log.DedupeLegacyRows() == 1 && log.CountRows() == 3);
             Check("48e. MemAddr извлекается из getLog",
                 MyJson.GetMemAddr("{\"Records\":[{\"MemAddr\":16610}]}") == "16610");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
+    private static void EventsIdempotencyTests()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "alcobarrier-ev-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+
+        try
+        {
+            Type eventsType = typeof(LogUsersDB).Assembly.GetType("AlcoBarrier.EventsDB", true);
+            var events = (BaseSQLite)Activator.CreateInstance(eventsType, new object[] { "events" });
+            events.Path = dir;
+            events.CreateDB();
+
+            MethodInfo write = eventsType.GetMethod("WriteEvent");
+            MethodInfo read = eventsType.GetMethod("ReadEventList");
+            string[] data =
+            {
+                "U1", "1A0000000000000000159E04", "1A0000000000000000159E04", "TM3"
+            };
+
+            write.Invoke(events, new object[] { data, DateTime.Now });
+            write.Invoke(events, new object[] { data, DateTime.Now });
+            var rows = (List<string[]>)read.Invoke(events, null);
+
+            Check("49. events: повторная задача по той же карте не создаётся",
+                rows.Count == 1, $"rows={rows.Count}");
         }
         finally
         {

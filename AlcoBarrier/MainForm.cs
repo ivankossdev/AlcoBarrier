@@ -42,6 +42,9 @@ namespace AlcoBarrier
         private readonly System.Windows.Forms.Timer _logRetentionTimer = new System.Windows.Forms.Timer();
         private readonly System.Windows.Forms.Timer _clockSyncTimer = new System.Windows.Forms.Timer();
         private int _clockSyncBusy;
+
+        private static readonly TimeSpan ClockSyncNormalInterval = TimeSpan.FromHours(24);
+        private static readonly TimeSpan ClockSyncRetryInterval = TimeSpan.FromMinutes(10);
         private int _syncBusy;
         private int _syncMinutes;
         private int _gridRowsLimit = SettingsDB.DefaultGridRowsLimit;
@@ -272,19 +275,32 @@ namespace AlcoBarrier
         }
 
         /// <summary>
-        /// Запускает опрос устройства с чекпоинтом, повторами getLog и догонкой
-        /// пропущенных записей (P2.5).
-        /// </summary>
-        /// <summary>
         /// Синхронизирует часы алкотестера по API (getTime/setTime) при старте и раз в сутки.
         /// </summary>
         private void StartClockSync(CancellationToken token)
         {
-            _ = SyncAlcoClockAsync(token);
-
-            _clockSyncTimer.Interval = (int)TimeSpan.FromHours(24).TotalMilliseconds;
             _clockSyncTimer.Tick += ClockSyncTimer_Tick;
+
+            if (!_settingsDb.GetSyncDeviceClock())
+            {
+                Logger.Info("Часы устройства: синхронизация отключена настройкой");
+                return;
+            }
+
+            _clockSyncTimer.Interval = (int)ClockSyncNormalInterval.TotalMilliseconds;
             _clockSyncTimer.Start();
+
+            _ = SyncAlcoClockAsync(token);
+        }
+
+        private void SetClockSyncRetry()
+        {
+            _clockSyncTimer.Interval = (int)ClockSyncRetryInterval.TotalMilliseconds;
+        }
+
+        private void SetClockSyncNormal()
+        {
+            _clockSyncTimer.Interval = (int)ClockSyncNormalInterval.TotalMilliseconds;
         }
 
         private async void ClockSyncTimer_Tick(object sender, EventArgs e)
@@ -311,6 +327,7 @@ namespace AlcoBarrier
             {
                 if (!_settingsDb.GetSyncDeviceClock())
                 {
+                    _clockSyncTimer.Stop();
                     Logger.Info("Часы устройства: синхронизация отключена настройкой");
                     return;
                 }
@@ -320,27 +337,32 @@ namespace AlcoBarrier
                 string stat = await AlcoReader.GetRequestCmd(AlcoClockSync.BuildGetStatCommand(), token);
                 if (string.IsNullOrEmpty(stat) || stat.StartsWith("Message :", StringComparison.Ordinal))
                 {
+                    SetClockSyncRetry();
                     Logger.Warning($"Часы устройства: не удалось получить статус: " +
-                                   $"{RequestAlcoReader.Snippet(stat)}");
+                                   $"{RequestAlcoReader.Snippet(stat)}; повтор через 10 мин");
                     return;
                 }
 
                 if (!AlcoClockSync.IsDeviceIdle(stat))
                 {
-                    Logger.Info("Часы устройства: устройство не в режиме ожидания, синхронизация пропущена");
+                    SetClockSyncRetry();
+                    Logger.Info("Часы устройства: устройство не в режиме ожидания, " +
+                                "синхронизация отложена на 10 минут");
                     return;
                 }
 
                 string timeJson = await AlcoReader.GetRequestCmd(AlcoClockSync.BuildGetTimeCommand(), token);
                 if (!AlcoClockSync.TryParseDeviceTime(timeJson, out DateTime deviceTime, out string parseError))
                 {
-                    Logger.Warning($"Часы устройства: {parseError}");
+                    SetClockSyncRetry();
+                    Logger.Warning($"Часы устройства: {parseError}; повтор через 10 мин");
                     return;
                 }
 
                 DateTime pcTime = DateTime.Now;
                 if (!AlcoClockSync.IsDriftSignificant(deviceTime, pcTime, out TimeSpan drift))
                 {
+                    SetClockSyncNormal();
                     Logger.Info($"Часы устройства: расхождение {AlcoClockSync.FormatDrift(drift)}, в норме");
                     return;
                 }
@@ -353,11 +375,13 @@ namespace AlcoBarrier
 
                 if (!AlcoClockSync.IsSetTimeSuccess(setResult))
                 {
+                    SetClockSyncRetry();
                     Logger.Warning($"Часы устройства: не удалось установить время: " +
-                                   $"{RequestAlcoReader.Snippet(setResult)}");
+                                   $"{RequestAlcoReader.Snippet(setResult)}; повтор через 10 мин");
                     return;
                 }
 
+                SetClockSyncNormal();
                 Logger.Info("Часы устройства синхронизированы");
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -366,7 +390,8 @@ namespace AlcoBarrier
             }
             catch (Exception ex)
             {
-                Logger.Warning($"Часы устройства: ошибка синхронизации: {ex.Message}");
+                SetClockSyncRetry();
+                Logger.Warning($"Часы устройства: ошибка синхронизации: {ex.Message}; повтор через 10 мин");
             }
             finally
             {
@@ -374,6 +399,10 @@ namespace AlcoBarrier
             }
         }
 
+        /// <summary>
+        /// Запускает опрос устройства с чекпоинтом, повторами getLog и догонкой
+        /// пропущенных записей (P2.5).
+        /// </summary>
         private void StartPolling(CancellationToken token)
         {
             var polling = new AlcoPollingService(
@@ -876,6 +905,20 @@ namespace AlcoBarrier
             _syncMinutes = _settingsDb.GetSyncMinutes();
             _syncTimer.Stop();
             StartSyncTimer(_syncMinutes);
+
+            if (_settingsDb.GetSyncDeviceClock())
+            {
+                _clockSyncTimer.Interval = (int)ClockSyncNormalInterval.TotalMilliseconds;
+                if (!_clockSyncTimer.Enabled)
+                    _clockSyncTimer.Start();
+
+                _ = SyncAlcoClockAsync(_cts.Token);
+            }
+            else
+            {
+                _clockSyncTimer.Stop();
+                Logger.Info("Часы устройства: синхронизация отключена настройкой");
+            }
 
             string configuredPath = _settingsDb.GetDataPath();
             string effectivePath = string.IsNullOrWhiteSpace(configuredPath)

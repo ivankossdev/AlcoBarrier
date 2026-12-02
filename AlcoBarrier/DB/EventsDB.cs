@@ -27,6 +27,12 @@ namespace AlcoBarrier
             // ДОБАВЛЕНО (этап 3): индекс для быстрого поиска по iduser.
             Write("CREATE INDEX IF NOT EXISTS idx_events_iduser ON events(iduser);");
 
+            // Одна карта — одна ожидающая задача. Повторные сбои блокировки
+            // не должны плодить дубли: оставляем самую раннюю задачу.
+            Write("DELETE FROM events WHERE id NOT IN " +
+                  "(SELECT MIN(id) FROM events GROUP BY hex);");
+            Write("CREATE UNIQUE INDEX IF NOT EXISTS ux_events_hex ON events(hex);");
+
             return $"База данных {NameDataBase} создана \n";
         }
 
@@ -34,7 +40,7 @@ namespace AlcoBarrier
         {
             DateTime dateTime = DateTime.Now;
             Write(
-                "INSERT INTO events (iduser, code, hex, cardtamplate, date, blockdate) " +
+                "INSERT OR IGNORE INTO events (iduser, code, hex, cardtamplate, date, blockdate) " +
                 "VALUES (@iduser, @code, @hex, @cardtamplate, @date, @blockdate)",
                 ("@iduser", Table[0]),
                 ("@code", Table[1]),
