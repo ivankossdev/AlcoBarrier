@@ -138,6 +138,13 @@ namespace AlcoBarrier
             {
                 throw;
             }
+            catch (OperationCanceledException e)
+            {
+                // HttpClient.Timeout тоже приходит как OperationCanceledException,
+                // но токен приложения при этом не отменён — это таймаут, а не закрытие.
+                Logger.Warning($"GetDictUsers: таймаут запроса Innerage ({e.Message})");
+                return null;
+            }
             catch (Exception e)
             {
                 Logger.Warning($"GetDictUsers failed: {e.Message}");
