@@ -6,7 +6,7 @@
 
 .NET Framework 4.8, WinForms, SQLite (Microsoft.Data.Sqlite), System.Text.Json.
 
-Пользовательская инструкция: [Docs/Инструкция_пользователя.md](Docs/Инструкция_пользователя.md).
+Пользовательская инструкция: [PDF](Docs/Инструкция_пользователя.pdf) · [Markdown](Docs/Инструкция_пользователя.md).
 
 ## Состав
 
