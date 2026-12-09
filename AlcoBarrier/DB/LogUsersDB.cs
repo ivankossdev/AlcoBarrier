@@ -80,6 +80,17 @@ namespace AlcoBarrier
         }
 
         /// <summary>
+        /// Записи для окна журнала: date, time, promille, user, cardnum, memaddr.
+        /// Сначала самые новые.
+        /// </summary>
+        public List<string[]> ReadRows()
+        {
+            return ReadListArray(
+                "SELECT date, time, promille, user, cardnum, memaddr " +
+                "FROM loguser ORDER BY date DESC, time DESC, id DESC;");
+        }
+
+        /// <summary>
         /// Все записи в порядке колонок WriteRow: date, time, promille, user, cardnum.
         /// Нужно для переноса старой общей базы loguser.db в месячные файлы.
         /// </summary>

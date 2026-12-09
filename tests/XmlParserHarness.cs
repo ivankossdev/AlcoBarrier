@@ -773,6 +773,18 @@ internal static class XmlParserHarness
                 log.WriteRow(row) && log.WriteRow(row) && log.CountRows() == 4);
             Check("48f. loguser: старые дубли удаляются, новые с MemAddr остаются",
                 log.DedupeLegacyRows() == 1 && log.CountRows() == 3);
+
+            var readRows = log.ReadRows();
+            bool hasMemAddr = false;
+            foreach (string[] readRow in readRows)
+            {
+                if (readRow.Length >= 6 && readRow[5] == "100")
+                    hasMemAddr = true;
+            }
+
+            Check("48g. loguser: окно получает memaddr и записи",
+                readRows.Count == 3 && hasMemAddr,
+                $"rows={readRows.Count}");
             Check("48e. MemAddr извлекается из getLog",
                 MyJson.GetMemAddr("{\"Records\":[{\"MemAddr\":16610}]}") == "16610");
         }

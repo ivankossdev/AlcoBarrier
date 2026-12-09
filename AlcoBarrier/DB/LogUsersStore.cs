@@ -53,6 +53,16 @@ namespace AlcoBarrier
             }
         }
 
+        /// <summary>Записи текущего месяца для окна журнала.</summary>
+        public List<string[]> ReadRows()
+        {
+            lock (_lock)
+            {
+                EnsureCurrentMonth();
+                return _current.ReadRows();
+            }
+        }
+
         private void EnsureCurrentMonth()
         {
             string month = DateTime.Now.ToString("yyyy-MM", CultureInfo.InvariantCulture);

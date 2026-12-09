@@ -52,6 +52,7 @@ namespace AlcoBarrier
         private SettingsDB _settingsDb;
         private NotifyIcon _notifyIcon;
         private bool _trayHintShown;
+        private LogUserForm _logUserForm;
         private bool _exitRequested;
 
         public MainForm()
@@ -847,6 +848,7 @@ namespace AlcoBarrier
             menu.Items.Add("Открыть", null, (s, e) => ShowFromTray());
             menu.Items.Add("Настройки...", null, (s, e) => OpenSettings());
             menu.Items.Add("Открыть папку с логами", null, (s, e) => OpenLogsFolder());
+            menu.Items.Add("Журнал замеров", null, (s, e) => OpenLogUserForm());
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Выход", null, (s, e) => ExitApplication());
 
@@ -885,6 +887,23 @@ namespace AlcoBarrier
                 MessageBox.Show(this,
                     "Не удалось открыть папку с логами:\n" + ex.Message,
                     "AlcoBarrier", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private void OpenLogUserForm()
+        {
+            if (_logUserForm == null || _logUserForm.IsDisposed)
+            {
+                _logUserForm = new LogUserForm(logUsersStore);
+                _logUserForm.FormClosed += (s, e) => _logUserForm = null;
+                _logUserForm.Show();
+            }
+            else
+            {
+                if (_logUserForm.WindowState == FormWindowState.Minimized)
+                    _logUserForm.WindowState = FormWindowState.Normal;
+
+                _logUserForm.Activate();
             }
         }
 
@@ -988,6 +1007,12 @@ namespace AlcoBarrier
                 e.Cancel = true;
                 HideToTray();
                 return;
+            }
+
+            if (_logUserForm != null)
+            {
+                _logUserForm.Close();
+                _logUserForm = null;
             }
 
             _syncTimer.Stop();
