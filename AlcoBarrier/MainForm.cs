@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Data;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
@@ -845,6 +846,7 @@ namespace AlcoBarrier
             var menu = new ContextMenuStrip();
             menu.Items.Add("Открыть", null, (s, e) => ShowFromTray());
             menu.Items.Add("Настройки...", null, (s, e) => OpenSettings());
+            menu.Items.Add("Открыть папку с логами", null, (s, e) => OpenLogsFolder());
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Выход", null, (s, e) => ExitApplication());
 
@@ -862,6 +864,28 @@ namespace AlcoBarrier
                 if (WindowState == FormWindowState.Minimized)
                     HideToTray();
             };
+        }
+
+        private void OpenLogsFolder()
+        {
+            try
+            {
+                string path = DataDirectory.LogsPath;
+                Directory.CreateDirectory(path);
+
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = path,
+                    UseShellExecute = true
+                });
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"Не удалось открыть папку логов: {DataDirectory.LogsPath}", ex);
+                MessageBox.Show(this,
+                    "Не удалось открыть папку с логами:\n" + ex.Message,
+                    "AlcoBarrier", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
 
         private void ShowFromTray()
