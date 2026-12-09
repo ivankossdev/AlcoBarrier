@@ -143,6 +143,7 @@
     <Compile Include="DB\SettingsDB.cs" />
     <Compile Include="Headers\DeviceEvent.cs" />
     <Compile Include="Headers\InnerageXmlParser.cs" />
+    <Compile Include="Headers\BasicAuth.cs" />
     <Compile Include="Headers\UsersParseResult.cs" />
     <EmbeddedResource Include="MainForm.resx">
       <DependentUpon>MainForm.cs</DependentUpon>

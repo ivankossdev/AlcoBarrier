@@ -16,13 +16,22 @@ namespace AlcoBarrier
         private readonly SettingsDB _settings;
 
         private readonly TextBox _ipInner = new TextBox();
-        private readonly TextBox _auth = new TextBox { UseSystemPasswordChar = true };
+        private readonly TextBox _login = new TextBox();
+        private readonly TextBox _password = new TextBox { UseSystemPasswordChar = true };
+        private readonly Label _authHint = new Label
+        {
+            AutoSize = true,
+            ForeColor = System.Drawing.Color.Firebrick,
+            Visible = false
+        };
         private readonly TextBox _key = new TextBox { UseSystemPasswordChar = true };
         private readonly TextBox _ipAlco = new TextBox();
         private readonly TextBox _syncMinutes = new TextBox();
         private readonly TextBox _gridRows = new TextBox();
         private readonly TextBox _logRetentionDays = new TextBox();
         private readonly TextBox _dataPath = new TextBox();
+        private string _originalAuthorization = string.Empty;
+        private bool _authorizationUnparsed;
         private readonly CheckBox _autostart = new CheckBox
         {
             Text = "Запускать при входе в систему",
@@ -51,7 +60,7 @@ namespace AlcoBarrier
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterParent;
             AutoScaleMode = AutoScaleMode.Font;
-            ClientSize = new Size(620, 430);
+            ClientSize = new Size(620, 490);
 
             var table = new TableLayoutPanel
             {
@@ -64,7 +73,9 @@ namespace AlcoBarrier
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
             AddRow(table, "IP Innerage (host:port):", _ipInner);
-            AddRow(table, "Authorization:", _auth);
+            AddRow(table, "Логин:", _login);
+            AddRow(table, "Пароль:", _password);
+            AddRow(table, string.Empty, _authHint);
             AddRow(table, "API-KEY:", _key);
             AddRow(table, "IP алкотестера:", _ipAlco);
             AddRow(table, "Синхронизация, минуты (0 — только при старте):", _syncMinutes);
@@ -130,8 +141,30 @@ namespace AlcoBarrier
             if (inner != null)
             {
                 _ipInner.Text = inner[0] ?? string.Empty;
-                _auth.Text = inner.Length > 1 ? inner[1] ?? string.Empty : string.Empty;
+                _originalAuthorization = inner.Length > 1 ? inner[1] ?? string.Empty : string.Empty;
                 _key.Text = inner.Length > 2 ? inner[2] ?? string.Empty : string.Empty;
+            }
+
+            _login.Text = string.Empty;
+            _password.Text = string.Empty;
+            _authHint.Visible = false;
+            _authorizationUnparsed = false;
+
+            if (!string.IsNullOrWhiteSpace(_originalAuthorization))
+            {
+                if (BasicAuth.TryParseHeader(_originalAuthorization,
+                        out string login, out string password))
+                {
+                    _login.Text = login;
+                    _password.Text = password;
+                }
+                else
+                {
+                    _authorizationUnparsed = true;
+                    _authHint.Text = "Текущий Authorization не удалось разобрать. " +
+                                     "Введите логин и пароль (при пустых полях значение сохранится).";
+                    _authHint.Visible = true;
+                }
             }
 
             string[] alco = _settings.GetSettingString(_settings.AlcoTable);
@@ -161,6 +194,32 @@ namespace AlcoBarrier
                 return;
             }
 
+            string login = _login.Text.Trim();
+            string password = _password.Text;
+            string authorization;
+
+            if (login.Length == 0 && password.Length == 0)
+            {
+                // Неразобранное старое значение не теряем при сохранении других настроек.
+                authorization = _authorizationUnparsed ? _originalAuthorization : string.Empty;
+            }
+            else
+            {
+                if (login.Length == 0 || password.Length == 0)
+                {
+                    ShowError("Укажите и логин, и пароль.");
+                    return;
+                }
+
+                if (login.IndexOf(':') >= 0)
+                {
+                    ShowError("Логин не должен содержать двоеточие.");
+                    return;
+                }
+
+                authorization = BasicAuth.BuildHeader(login, password);
+            }
+
             if (!TryReadInt(_syncMinutes.Text, 0, 1440, "интервал синхронизации", out int syncMinutes)) return;
             if (!TryReadInt(_gridRows.Text, 1, 10000, "строк в таблице", out int gridRows)) return;
             if (!TryReadInt(_logRetentionDays.Text, 0, 3650, "хранение логов", out int logRetentionDays)) return;
@@ -185,7 +244,7 @@ namespace AlcoBarrier
                 _settings.ReWriteSettingsInner(
                     _settings.InnerTable,
                     ipInner,
-                    _auth.Text.Trim(),
+                    authorization,
                     _key.Text.Trim(),
                     "0",
                     "0",

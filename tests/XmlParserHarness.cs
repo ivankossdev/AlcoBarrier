@@ -64,6 +64,7 @@ internal static class XmlParserHarness
         LogUserIdempotencyTests();
         EventsIdempotencyTests();
         AuditTests();
+        BasicAuthTests();
         SettingsTests();
         LogRetentionTests();
         LogRotationTests();
@@ -845,6 +846,42 @@ internal static class XmlParserHarness
         {
             try { Directory.Delete(dir, true); } catch { }
         }
+    }
+
+    private static void BasicAuthTests()
+    {
+        Check("51. BasicAuth: installer/installer в Base64",
+            BasicAuth.ToBase64("installer", "installer") == "aW5zdGFsbGVyOmluc3RhbGxlcg==");
+        Check("51a. BasicAuth: готовый заголовок",
+            BasicAuth.BuildHeader("installer", "installer") ==
+            "Basic aW5zdGFsbGVyOmluc3RhbGxlcg==");
+
+        bool parsed = BasicAuth.TryParseHeader(
+            "Basic aW5zdGFsbGVyOmluc3RhbGxlcg==",
+            out string login, out string password);
+        Check("51b. BasicAuth: заголовок разбирается обратно",
+            parsed && login == "installer" && password == "installer",
+            $"{login}/{password}");
+
+        bool colon = BasicAuth.TryParseHeader(
+            BasicAuth.BuildHeader("user", "p:a:ss"),
+            out string colonLogin, out string colonPassword);
+        Check("51c. BasicAuth: двоеточие в пароле сохраняется",
+            colon && colonLogin == "user" && colonPassword == "p:a:ss",
+            $"{colonLogin}/{colonPassword}");
+
+        bool unicode = BasicAuth.TryParseHeader(
+            BasicAuth.BuildHeader("Пользователь", "пароль"),
+            out string unicodeLogin, out string unicodePassword);
+        Check("51d. BasicAuth: кириллица",
+            unicode && unicodeLogin == "Пользователь" && unicodePassword == "пароль");
+
+        Check("51e. BasicAuth: старый формат login:password",
+            BasicAuth.TryParseHeader("user:pass", out string rawLogin, out string rawPassword) &&
+            rawLogin == "user" && rawPassword == "pass");
+        Check("51f. BasicAuth: некорректное значение отклоняется",
+            !BasicAuth.TryParseHeader("Basic !!!", out _, out _) &&
+            !BasicAuth.TryParseHeader("", out _, out _));
     }
 
     private static void SettingsTests()
