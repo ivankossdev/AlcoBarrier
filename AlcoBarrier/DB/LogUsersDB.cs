@@ -81,13 +81,47 @@ namespace AlcoBarrier
 
         /// <summary>
         /// Записи для окна журнала: date, time, promille, user, cardnum, memaddr.
-        /// Сначала самые новые.
+        /// Сначала самые новые. day — необязательный фильтр по дате (yyyy-MM-dd).
         /// </summary>
-        public List<string[]> ReadRows()
+        public List<string[]> ReadRows(string day = null)
         {
-            return ReadListArray(
-                "SELECT date, time, promille, user, cardnum, memaddr " +
-                "FROM loguser ORDER BY date DESC, time DESC, id DESC;");
+            string memaddr = HasMemAddrColumn() ? "memaddr" : "'' AS memaddr";
+            string filter = string.IsNullOrWhiteSpace(day) ? string.Empty : " WHERE date = @day";
+            string sql = "SELECT date, time, promille, user, cardnum, " + memaddr +
+                         " FROM loguser" + filter +
+                         " ORDER BY date DESC, time DESC, id DESC;";
+
+            return string.IsNullOrWhiteSpace(day)
+                ? ReadListArray(sql)
+                : ReadListArray(sql, ("@day", day.Trim()));
+        }
+
+        /// <summary>Даты, за которые есть записи (для выбора дня).</summary>
+        public List<string> ReadDays()
+        {
+            var days = new List<string>();
+            foreach (string[] row in ReadListArray(
+                         "SELECT DISTINCT date FROM loguser ORDER BY date DESC;"))
+            {
+                if (row.Length > 0 && !string.IsNullOrWhiteSpace(row[0]))
+                    days.Add(row[0]);
+            }
+
+            return days;
+        }
+
+        private bool HasMemAddrColumn()
+        {
+            foreach (string[] column in ReadListArray("PRAGMA table_info(loguser);"))
+            {
+                if (column.Length > 1 &&
+                    string.Equals(column[1], "memaddr", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         /// <summary>

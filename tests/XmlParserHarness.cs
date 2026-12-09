@@ -785,6 +785,11 @@ internal static class XmlParserHarness
             Check("48g. loguser: окно получает memaddr и записи",
                 readRows.Count == 3 && hasMemAddr,
                 $"rows={readRows.Count}");
+
+            Check("48h. loguser: выбор дня фильтрует записи",
+                log.ReadRows("2026-12-02").Count == 3 &&
+                log.ReadRows("2026-12-01").Count == 0 &&
+                log.ReadDays().Count == 1);
             Check("48e. MemAddr извлекается из getLog",
                 MyJson.GetMemAddr("{\"Records\":[{\"MemAddr\":16610}]}") == "16610");
         }

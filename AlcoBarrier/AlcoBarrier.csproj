@@ -129,7 +129,9 @@
     <Compile Include="Requests\AlcoClockSync.cs" />
     <Compile Include="Requests\AuditStore.cs" />
     <Compile Include="Requests\RequestInner.cs" />
-    <Compile Include="LogUserForm.cs" />
+    <Compile Include="LogUserForm.cs">
+      <SubType>Form</SubType>
+    </Compile>
     <Compile Include="MainForm.cs">
       <SubType>Form</SubType>
     </Compile>

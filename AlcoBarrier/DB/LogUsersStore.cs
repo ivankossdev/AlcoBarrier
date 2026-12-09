@@ -63,6 +63,81 @@ namespace AlcoBarrier
             }
         }
 
+        /// <summary>Месяцы, для которых есть база loguser-YYYY-MM.db, новые первыми.</summary>
+        public List<string> GetAvailableMonths()
+        {
+            var months = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+
+            try
+            {
+                foreach (string file in Directory.GetFiles(_dataPath, BaseName + "-????-??.db"))
+                {
+                    string name = Path.GetFileNameWithoutExtension(file);
+                    string month = name.Substring(BaseName.Length + 1);
+                    if (IsMonth(month) && seen.Add(month))
+                        months.Add(month);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("loguser: не удалось получить список месячных баз", ex);
+            }
+
+            string current = DateTime.Now.ToString("yyyy-MM", CultureInfo.InvariantCulture);
+            if (seen.Add(current))
+                months.Add(current);
+
+            months.Sort(StringComparer.Ordinal);
+            months.Reverse();
+            return months;
+        }
+
+        /// <summary>Записи выбранного месяца (архива) с необязательным фильтром по дню.</summary>
+        public List<string[]> ReadRows(string month, string day)
+        {
+            if (!IsMonth(month))
+                throw new ArgumentException($"Некорректный месяц: {month}", nameof(month));
+
+            lock (_lock)
+            {
+                if (string.Equals(month, DateTime.Now.ToString("yyyy-MM", CultureInfo.InvariantCulture),
+                        StringComparison.Ordinal))
+                {
+                    EnsureCurrentMonth();
+                    return _current.ReadRows(day);
+                }
+
+                var archive = new LogUsersDB(BaseName + "-" + month) { Path = _dataPath };
+                return archive.ReadRows(day);
+            }
+        }
+
+        public List<string> ReadDays(string month)
+        {
+            if (!IsMonth(month))
+                return new List<string>();
+
+            lock (_lock)
+            {
+                if (string.Equals(month, DateTime.Now.ToString("yyyy-MM", CultureInfo.InvariantCulture),
+                        StringComparison.Ordinal))
+                {
+                    EnsureCurrentMonth();
+                    return _current.ReadDays();
+                }
+
+                var archive = new LogUsersDB(BaseName + "-" + month) { Path = _dataPath };
+                return archive.ReadDays();
+            }
+        }
+
+        private static bool IsMonth(string month)
+        {
+            return DateTime.TryParseExact(month + "-01", "yyyy-MM-dd",
+                CultureInfo.InvariantCulture, DateTimeStyles.None, out _);
+        }
+
         private void EnsureCurrentMonth()
         {
             string month = DateTime.Now.ToString("yyyy-MM", CultureInfo.InvariantCulture);
