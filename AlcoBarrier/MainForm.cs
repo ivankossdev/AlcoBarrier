@@ -62,11 +62,14 @@ namespace AlcoBarrier
         private NotifyIcon _notifyIcon;
         private bool _trayHintShown;
         private LogUserForm _logUserForm;
+        private ToolStripStatusLabel _syncStatusLabel;
         private bool _exitRequested;
 
         public MainForm()
         {
             InitializeComponent();
+
+            InitializeSyncStatusIndicator();
 
             // ИЗМЕНЕНО (P1): данные и логи живут в постоянном каталоге
             // (%ProgramData%\AlcoBarrier), а не в текущем рабочем каталоге процесса.
@@ -84,6 +87,46 @@ namespace AlcoBarrier
             _syncTimer.Tick += SyncTimer_Tick;
 
             _ = InitializeAsync(_cts.Token);
+        }
+
+        private void InitializeSyncStatusIndicator()
+        {
+            _syncStatusLabel = new ToolStripStatusLabel
+            {
+                Name = "syncStatusLabel",
+                Text = "Синхронизация: —",
+                AutoSize = true,
+                Margin = new Padding(10, 3, 0, 2),
+                ToolTipText = "Синхронизация сотрудников ещё не выполнялась"
+            };
+
+            statusStrip1.Items.Add(_syncStatusLabel);
+        }
+
+        private void SetSyncStatus(string text, Color color, string tooltip)
+        {
+            if (IsDisposed)
+                return;
+
+            if (InvokeRequired)
+            {
+                try
+                {
+                    BeginInvoke(new Action(() => SetSyncStatus(text, color, tooltip)));
+                }
+                catch
+                {
+                    // Форма уже закрывается.
+                }
+                return;
+            }
+
+            if (_syncStatusLabel == null)
+                return;
+
+            _syncStatusLabel.Text = text;
+            _syncStatusLabel.BackColor = color;
+            _syncStatusLabel.ToolTipText = tooltip;
         }
 
         /// <summary>
@@ -1208,12 +1251,24 @@ namespace AlcoBarrier
             if (Interlocked.CompareExchange(ref _syncBusy, 1, 0) != 0)
                 return;
 
+            Color orange = Color.FromArgb(255, 235, 156);
+            Color green = Color.FromArgb(198, 239, 206);
+            Color red = Color.FromArgb(255, 199, 206);
+            Color idle = SystemColors.Control;
+
+            SetSyncStatus("Синхронизация: идёт...", orange,
+                $"Синхронизация сотрудников начата в {DateTime.Now:HH:mm}");
+
             try
             {
                 // ИЗМЕНЕНО (этап 3): получаем список карт и атомарно заменяем таблицу
                 // в рамках одной транзакции. Если связь оборвется на середине — база останется старой.
                 UsersParseResult parsed = await requestInner.GetDictUsers(token);
-                if (token.IsCancellationRequested) return;
+                if (token.IsCancellationRequested)
+                {
+                    SetSyncStatus("Синхронизация: —", idle, "Синхронизация отменена");
+                    return;
+                }
 
                 // ИЗМЕНЕНО (пункт 1): неудачный или пустой ответ Innerage больше не обнуляет employees.
                 // ИЗМЕНЕНО (рефакторинг XmlHandler): различаем сетевую ошибку, неразобранный XML,
@@ -1221,6 +1276,8 @@ namespace AlcoBarrier
                 // база остаётся прежней, но в лог пишется своя причина.
                 if (parsed == null)
                 {
+                    SetSyncStatus("Синхронизация: ошибка", red,
+                        "Нет ответа от Innerage");
                     Logger.Error("SychroInnerDB: не удалось получить ответ от Innerage, " +
                                  "локальная база employees оставлена без изменений");
                     return;
@@ -1228,6 +1285,8 @@ namespace AlcoBarrier
 
                 if (!parsed.XmlParsed)
                 {
+                    SetSyncStatus("Синхронизация: ошибка", red,
+                        "Ответ Innerage не разобран: " + (parsed.Error ?? "неизвестная ошибка"));
                     Logger.Error($"SychroInnerDB: ответ Innerage не разобран ({parsed.Error}), " +
                                  $"локальная база employees оставлена без изменений");
                     return;
@@ -1235,6 +1294,8 @@ namespace AlcoBarrier
 
                 if (!parsed.StructureFound)
                 {
+                    SetSyncStatus("Синхронизация: ошибка", red,
+                        "В ответе Innerage нет ожидаемой структуры: " + (parsed.Warning ?? ""));
                     Logger.Warning($"SychroInnerDB: в ответе Innerage нет ожидаемой структуры ({parsed.Warning}), " +
                                    $"локальная база employees оставлена без изменений");
                     return;
@@ -1242,6 +1303,8 @@ namespace AlcoBarrier
 
                 if (parsed.Cards.Count == 0)
                 {
+                    SetSyncStatus("Синхронизация: ошибка", red,
+                        "Innerage не вернул ни одной карты");
                     Logger.Warning($"SychroInnerDB: Innerage не вернул ни одной карты ({parsed.Warning}), " +
                                    $"локальная база employees оставлена без изменений");
                     return;
@@ -1252,7 +1315,19 @@ namespace AlcoBarrier
 
                 await Task.Run(() => emploeyesDB.ReplaceAll(parsed.Cards), token);
 
+                SetSyncStatus($"Синхронизация: OK {DateTime.Now:HH:mm} ({parsed.Cards.Count})", green,
+                    $"Синхронизировано карт: {parsed.Cards.Count}");
                 Logger.Info($"SychroInnerDB: employees синхронизирована, карт: {parsed.Cards.Count}");
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                SetSyncStatus("Синхронизация: —", idle, "Синхронизация отменена");
+                throw;
+            }
+            catch (Exception ex)
+            {
+                SetSyncStatus("Синхронизация: ошибка", red, ex.Message);
+                throw;
             }
             finally
             {
