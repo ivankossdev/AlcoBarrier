@@ -109,6 +109,8 @@ namespace AlcoBarrier
                 setDb.WriteSettingsAlco(setDb.AlcoTable, "127.0.0.1");
                 Logger.Info("settings.db: setAlco initialized with defaults (ip=127.0.0.1)");
             }
+
+            setDb.EnsureAlcoDevices();
         }
 
         EmloeyesDB emploeyesDB;
@@ -116,7 +118,15 @@ namespace AlcoBarrier
         LogUsersStore logUsersStore;
         MyJson myJson;
         RequestInner requestInner;
-        RequestAlcoReader AlcoReader;
+        List<AlcoDeviceContext> _alcoDevices = new List<AlcoDeviceContext>();
+
+        private sealed class AlcoDeviceContext
+        {
+            public string IpAddress;
+            public string Name;
+            public RequestAlcoReader Reader;
+            public CancellationTokenSource Cts;
+        }
         // ИЗМЕНЕНО: блокировка мгновенная, BlockHour/BlockMinute больше не используются.
 
         private void InitClass()
@@ -124,15 +134,28 @@ namespace AlcoBarrier
             SettingsDB setDb = _settingsDb;
 
             string[] ParamsInner = setDb.GetSettingString(setDb.InnerTable);
-            string[] IpAlcoTester = setDb.GetSettingString(setDb.AlcoTable);
+            List<AlcoDeviceSetting> devices = setDb.GetAlcoDevices();
 
             // ИЗМЕНЕНО (P1): все рабочие базы — в каталоге данных.
             emploeyesDB = new EmloeyesDB("employees") { Path = DataDirectory.DataPath };
             events = new EventsDB("events") { Path = DataDirectory.DataPath };
-            logUsersStore = new LogUsersStore(DataDirectory.DataPath);
+            logUsersStore = new LogUsersStore(DataDirectory.DataPath,
+                devices.Count > 0 ? devices[0].IpAddress : null);
 
             requestInner = new RequestInner(ParamsInner[0], ParamsInner[1], ParamsInner[2]);
-            AlcoReader = new RequestAlcoReader(IpAlcoTester[0]);
+
+            _alcoDevices.Clear();
+            foreach (AlcoDeviceSetting device in devices)
+            {
+                _alcoDevices.Add(new AlcoDeviceContext
+                {
+                    IpAddress = device.IpAddress,
+                    Name = device.Name,
+                    Reader = new RequestAlcoReader(device.IpAddress)
+                });
+            }
+
+            UpdateAlcoStatus();
 
             // ДОБАВЛЕНО (P2.4): MyJson ищет карты в employees.db каталога данных,
             // а не в текущем рабочем каталоге процесса.
@@ -275,9 +298,7 @@ namespace AlcoBarrier
             if (token.IsCancellationRequested) return;
             toolStripStatusLabel1.Text = result;
 
-            result = await AlcoReader.GetRequestCmd(myJson.CmdTypeHeader("getInf"), token);
-            if (token.IsCancellationRequested) return;
-            toolStripStatusLabel2.Text = myJson.GetInfoAlcoBarrier(result);
+            UpdateAlcoStatus();
         }
 
         /// <summary>
@@ -340,55 +361,26 @@ namespace AlcoBarrier
 
                 token.ThrowIfCancellationRequested();
 
-                string stat = await AlcoReader.GetRequestCmd(AlcoClockSync.BuildGetStatCommand(), token);
-                if (string.IsNullOrEmpty(stat) || stat.StartsWith("Message :", StringComparison.Ordinal))
-                {
-                    SetClockSyncRetry();
-                    Logger.Warning($"Часы устройства: не удалось получить статус: " +
-                                   $"{RequestAlcoReader.Snippet(stat)}; повтор через 10 мин");
-                    return;
-                }
-
-                if (!AlcoClockSync.IsDeviceIdle(stat))
-                {
-                    SetClockSyncRetry();
-                    Logger.Info("Часы устройства: устройство не в режиме ожидания, " +
-                                "синхронизация отложена на 10 минут");
-                    return;
-                }
-
-                string timeJson = await AlcoReader.GetRequestCmd(AlcoClockSync.BuildGetTimeCommand(), token);
-                if (!AlcoClockSync.TryParseDeviceTime(timeJson, out DateTime deviceTime, out string parseError))
-                {
-                    SetClockSyncRetry();
-                    Logger.Warning($"Часы устройства: {parseError}; повтор через 10 мин");
-                    return;
-                }
-
-                DateTime pcTime = DateTime.Now;
-                if (!AlcoClockSync.IsDriftSignificant(deviceTime, pcTime, out TimeSpan drift))
+                AlcoDeviceContext[] devices = _alcoDevices.ToArray();
+                if (devices.Length == 0)
                 {
                     SetClockSyncNormal();
-                    Logger.Info($"Часы устройства: расхождение {AlcoClockSync.FormatDrift(drift)}, в норме");
+                    Logger.Info("Часы устройств: алкотестеры не настроены");
                     return;
                 }
 
-                Logger.Info($"Часы устройства: расхождение {AlcoClockSync.FormatDrift(drift)}, " +
-                            "синхронизация...");
-
-                string setResult = await AlcoReader.GetRequestCmd(
-                    AlcoClockSync.BuildSetTimeCommand(pcTime), token);
-
-                if (!AlcoClockSync.IsSetTimeSuccess(setResult))
+                bool retry = false;
+                foreach (AlcoDeviceContext device in devices)
                 {
-                    SetClockSyncRetry();
-                    Logger.Warning($"Часы устройства: не удалось установить время: " +
-                                   $"{RequestAlcoReader.Snippet(setResult)}; повтор через 10 мин");
-                    return;
+                    token.ThrowIfCancellationRequested();
+                    if (await SyncAlcoClockDeviceAsync(device, token))
+                        retry = true;
                 }
 
-                SetClockSyncNormal();
-                Logger.Info("Часы устройства синхронизированы");
+                if (retry)
+                    SetClockSyncRetry();
+                else
+                    SetClockSyncNormal();
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
@@ -405,24 +397,169 @@ namespace AlcoBarrier
             }
         }
 
+        /// <summary>Возвращает true, если нужен повтор синхронизации этого устройства.</summary>
+        private async Task<bool> SyncAlcoClockDeviceAsync(AlcoDeviceContext device,
+            CancellationToken token)
+        {
+            try
+            {
+                string stat = await device.Reader.GetRequestCmd(
+                    AlcoClockSync.BuildGetStatCommand(), token);
+
+                if (string.IsNullOrEmpty(stat) || stat.StartsWith("Message :", StringComparison.Ordinal))
+                {
+                    Logger.Warning($"Часы устройства [{device.IpAddress}]: не удалось получить статус: " +
+                                   $"{RequestAlcoReader.Snippet(stat)}; повтор через 10 мин");
+                    return true;
+                }
+
+                if (!AlcoClockSync.IsDeviceIdle(stat))
+                {
+                    Logger.Info($"Часы устройства [{device.IpAddress}]: не в режиме ожидания, " +
+                                "синхронизация отложена на 10 минут");
+                    return true;
+                }
+
+                string timeJson = await device.Reader.GetRequestCmd(
+                    AlcoClockSync.BuildGetTimeCommand(), token);
+
+                if (!AlcoClockSync.TryParseDeviceTime(timeJson,
+                        out DateTime deviceTime, out string parseError))
+                {
+                    Logger.Warning($"Часы устройства [{device.IpAddress}]: {parseError}; " +
+                                   "повтор через 10 мин");
+                    return true;
+                }
+
+                DateTime pcTime = DateTime.Now;
+                if (!AlcoClockSync.IsDriftSignificant(deviceTime, pcTime, out TimeSpan drift))
+                {
+                    Logger.Info($"Часы устройства [{device.IpAddress}]: " +
+                                $"расхождение {AlcoClockSync.FormatDrift(drift)}, в норме");
+                    return false;
+                }
+
+                Logger.Info($"Часы устройства [{device.IpAddress}]: " +
+                            $"расхождение {AlcoClockSync.FormatDrift(drift)}, синхронизация...");
+
+                string setResult = await device.Reader.GetRequestCmd(
+                    AlcoClockSync.BuildSetTimeCommand(pcTime), token);
+
+                if (!AlcoClockSync.IsSetTimeSuccess(setResult))
+                {
+                    Logger.Warning($"Часы устройства [{device.IpAddress}]: не удалось установить время: " +
+                                   $"{RequestAlcoReader.Snippet(setResult)}; повтор через 10 мин");
+                    return true;
+                }
+
+                Logger.Info($"Часы устройства [{device.IpAddress}] синхронизированы");
+                return false;
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Часы устройства [{device.IpAddress}]: ошибка синхронизации: " +
+                               $"{ex.Message}; повтор через 10 мин");
+                return true;
+            }
+        }
+
         /// <summary>
         /// Запускает опрос устройства с чекпоинтом, повторами getLog и догонкой
         /// пропущенных записей (P2.5).
         /// </summary>
         private void StartPolling(CancellationToken token)
         {
-            var polling = new AlcoPollingService(
-                (request, ct) => AlcoReader.GetRequestCmd(request, ct),
-                () => _settingsDb.GetAlcoLastRecord(),
-                value => _settingsDb.SetAlcoLastRecord(value),
-                ProcessRecordAsync,
-                (ms, ct) => Task.Delay(ms, ct));
+            if (_alcoDevices.Count == 0)
+            {
+                Logger.Warning("Алкотестеры не настроены: опрос не запущен");
+                return;
+            }
 
-            _ = polling.RunAsync(token);
+            foreach (AlcoDeviceContext device in _alcoDevices)
+            {
+                AlcoDeviceContext context = device;
+                context.Cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+
+                var polling = new AlcoPollingService(
+                    (request, ct) => context.Reader.GetRequestCmd(request, ct),
+                    () => _settingsDb.GetAlcoDeviceCheckpoint(context.IpAddress),
+                    value => _settingsDb.SetAlcoDeviceCheckpoint(context.IpAddress, value),
+                    (result, ct) => ProcessRecordAsync(result, context, ct),
+                    (ms, ct) => Task.Delay(ms, ct),
+                    info: message => Logger.Info($"[{context.IpAddress}] {message}"),
+                    warning: message => Logger.Warning($"[{context.IpAddress}] {message}"));
+
+                _ = polling.RunAsync(context.Cts.Token);
+            }
+        }
+
+        private void StopAlcoDevices()
+        {
+            foreach (AlcoDeviceContext device in _alcoDevices)
+            {
+                try
+                {
+                    device.Cts?.Cancel();
+                    device.Cts?.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Алкотестер {device.IpAddress}: ошибка остановки опроса: {ex.Message}");
+                }
+
+                try
+                {
+                    device.Reader?.Dispose();
+                }
+                catch
+                {
+                    // Не критично при перезапуске опроса.
+                }
+            }
+
+            _alcoDevices.Clear();
+        }
+
+        private void RestartAlcoDevices()
+        {
+            if (_exitRequested)
+                return;
+
+            StopAlcoDevices();
+
+            foreach (AlcoDeviceSetting device in _settingsDb.GetAlcoDevices())
+            {
+                _alcoDevices.Add(new AlcoDeviceContext
+                {
+                    IpAddress = device.IpAddress,
+                    Name = device.Name,
+                    Reader = new RequestAlcoReader(device.IpAddress)
+                });
+            }
+
+            UpdateAlcoStatus();
+            StartPolling(_cts.Token);
+
+            Logger.Info($"Алкотестеры: опрос перезапущен, устройств: {_alcoDevices.Count}");
+        }
+
+        private void UpdateAlcoStatus()
+        {
+            if (toolStripStatusLabel2 == null)
+                return;
+
+            toolStripStatusLabel2.Text = _alcoDevices.Count == 0
+                ? "Алкотестеры не настроены"
+                : $"Алкотестеров: {_alcoDevices.Count}";
         }
 
         /// <summary>Обработка одной записи getLog (замер или служебное событие).</summary>
-        private async Task ProcessRecordAsync(string result, CancellationToken token)
+        private async Task ProcessRecordAsync(string result, AlcoDeviceContext device,
+            CancellationToken token)
         {
             string[] rows = await Task.Run(
                 () => myJson.GetArrayResult(result, out _),
@@ -430,15 +567,16 @@ namespace AlcoBarrier
 
             if (rows[0] != null && rows[1] != null && rows[2] != null)
             {
-                AddRowToGrid(rows);
+                AddRowToGrid(rows, device.IpAddress);
 
                 string memAddr = MyJson.GetMemAddr(result);
                 bool inserted = await Task.Run(
-                    () => logUsersStore.WriteRow(rows, memAddr), token);
+                    () => logUsersStore.WriteRow(rows, memAddr, device.IpAddress), token);
 
                 if (!inserted && !string.IsNullOrEmpty(memAddr))
                 {
-                    Logger.Info($"loguser: запись MemAddr={memAddr} уже есть, дубль не записан");
+                    Logger.Info($"loguser: запись MemAddr={memAddr} ({device.IpAddress}) уже есть, " +
+                                "дубль не записан");
                 }
 
                 // ИЗМЕНЕНО (пункт 4): «карта не передана» и «карта неизвестна» —
@@ -479,7 +617,7 @@ namespace AlcoBarrier
                     }
                     else
                     {
-                        Logger.Warning($"Unknown card: {rows[4]} (positive, no block)");
+                        Logger.Warning($"Unknown card: {rows[4]} ({device.IpAddress}, positive, no block)");
                     }
                 }
                 else if (IsZeroMeasurement(rows[2]))
@@ -492,7 +630,8 @@ namespace AlcoBarrier
                         int removed = await CancelEventsForCardAsync(data, token);
                         if (removed > 0)
                         {
-                            Logger.Info($"Замер 0.00: у карты {data[2]} удалено событий: {removed}");
+                            Logger.Info($"Замер 0.00: у карты {data[2]} удалено событий: {removed} " +
+                                        $"({device.IpAddress})");
                         }
 
                         await requestInner.BlockedUser(false,
@@ -500,7 +639,7 @@ namespace AlcoBarrier
                     }
                     else
                     {
-                        Logger.Warning($"Unknown card: {rows[4]} (zero, no unblock)");
+                        Logger.Warning($"Unknown card: {rows[4]} ({device.IpAddress}, zero, no unblock)");
                     }
                 }
             }
@@ -553,16 +692,30 @@ namespace AlcoBarrier
             }, token);
         }
 
-        private void AddRowToGrid(string[] rows)
+        private void AddRowToGrid(string[] rows, string deviceIp)
         {
             if (InvokeRequired)
             {
-                Invoke(new Action(() => AddRowToGrid(rows)));
+                Invoke(new Action(() => AddRowToGrid(rows, deviceIp)));
                 return;
             }
 
-            dataGridView1.Rows.Add(rows);
+            EnsureDeviceColumn();
+            dataGridView1.Rows.Add(rows[0], rows[1], rows[2], rows[3], rows[4], deviceIp);
             TrimGridRows();
+        }
+
+        private void EnsureDeviceColumn()
+        {
+            if (dataGridView1.Columns.Contains("Device"))
+                return;
+
+            dataGridView1.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = "Device",
+                HeaderText = "Устройство",
+                FillWeight = 100
+            });
         }
 
         /// <summary>
@@ -960,6 +1113,8 @@ namespace AlcoBarrier
             _syncTimer.Stop();
             StartSyncTimer(_syncMinutes);
 
+            RestartAlcoDevices();
+
             if (_settingsDb.GetSyncDeviceClock())
             {
                 _clockSyncTimer.Interval = (int)ClockSyncNormalInterval.TotalMilliseconds;
@@ -1030,9 +1185,9 @@ namespace AlcoBarrier
             }
 
             _cts.Cancel();
+            StopAlcoDevices();
 
             requestInner?.Dispose();
-            AlcoReader?.Dispose();
         }
     }
 }

@@ -65,7 +65,7 @@ namespace AlcoBarrier
                 if (!_transportErrorLogged)
                 {
                     _transportErrorLogged = true;
-                    Logger.Warning($"AlcoReader {Snippet(request, 120)}: {e.Message}");
+                    Logger.Warning($"AlcoReader [{IpAddress}] {Snippet(request, 120)}: {e.Message}");
                 }
 
                 responseBody = $"Message :{e.Message}";
@@ -92,7 +92,8 @@ namespace AlcoBarrier
                 if (!transportFailure && !_parseErrorLogged)
                 {
                     _parseErrorLogged = true;
-                    Logger.Warning($"AlcoReader: ответ не является JSON ({Snippet(responseBody)}): {e.Message}");
+                    Logger.Warning($"AlcoReader [{IpAddress}]: ответ не является JSON " +
+                               $"({Snippet(responseBody)}): {e.Message}");
                 }
             }
 

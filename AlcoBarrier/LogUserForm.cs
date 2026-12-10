@@ -116,6 +116,7 @@ namespace AlcoBarrier
             AddColumn("user", "Сотрудник", 240);
             AddColumn("cardnum", "Карта", 140);
             AddColumn("memaddr", "MemAddr", 90);
+            AddColumn("device", "Устройство", 120);
 
             Controls.Add(_grid);
             Controls.Add(toolbar);
@@ -246,7 +247,8 @@ namespace AlcoBarrier
                     row.Length > 2 ? row[2] : string.Empty,
                     row.Length > 3 ? row[3] ?? string.Empty : string.Empty,
                     row.Length > 4 ? row[4] ?? string.Empty : string.Empty,
-                    row.Length > 5 ? row[5] ?? string.Empty : string.Empty);
+                    row.Length > 5 ? row[5] ?? string.Empty : string.Empty,
+                    row.Length > 6 ? row[6] ?? string.Empty : string.Empty);
             }
 
             _grid.ResumeLayout();
@@ -283,7 +285,7 @@ namespace AlcoBarrier
                 try
                 {
                     var builder = new StringBuilder();
-                    builder.AppendLine("Дата;Время;Промилле;Сотрудник;Карта;MemAddr");
+                    builder.AppendLine("Дата;Время;Промилле;Сотрудник;Карта;MemAddr;Устройство");
 
                     foreach (string[] row in _currentRows)
                     {
@@ -293,7 +295,8 @@ namespace AlcoBarrier
                             Csv(row.Length > 2 ? row[2] : string.Empty),
                             Csv(row.Length > 3 ? row[3] : string.Empty),
                             Csv(row.Length > 4 ? row[4] : string.Empty),
-                            Csv(row.Length > 5 ? row[5] : string.Empty)));
+                            Csv(row.Length > 5 ? row[5] : string.Empty),
+                            Csv(row.Length > 6 ? row[6] : string.Empty)));
                     }
 
                     File.WriteAllText(dialog.FileName, builder.ToString(), new UTF8Encoding(true));

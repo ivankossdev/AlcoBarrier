@@ -1,9 +1,25 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using Microsoft.Data.Sqlite;
 
 namespace AlcoBarrier
 {
+    /// <summary>Настройка одного алкотестера.</summary>
+    public sealed class AlcoDeviceSetting
+    {
+        public string IpAddress { get; set; }
+        public string Name { get; set; }
+        public string LastRecord { get; set; }
+
+        public override string ToString()
+        {
+            return string.IsNullOrWhiteSpace(Name)
+                ? IpAddress
+                : $"{IpAddress} — {Name}";
+        }
+    }
+
     public class SettingsDB : BaseSQLite
     {
         /// <summary>Интервал периодической синхронизации по умолчанию, минуты.</summary>
@@ -24,6 +40,7 @@ namespace AlcoBarrier
         }
         public string InnerTable { get; } = "setInner";
         public string AlcoTable { get; } = "setAlco";
+        public string AlcoDevicesTable { get; } = "alco_devices";
 
         string SqlCommand { get; set; } = string.Empty;
 
@@ -47,6 +64,12 @@ namespace AlcoBarrier
 
             SqlCommand = $"CREATE TABLE IF NOT EXISTS {AlcoTable} " +
                          $"(id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, IpAddress TEXT NOT NULL);";
+            Write(SqlCommand);
+
+            SqlCommand = $"CREATE TABLE IF NOT EXISTS {AlcoDevicesTable} " +
+                         $"(id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, " +
+                         $"IpAddress TEXT NOT NULL UNIQUE, Name TEXT, " +
+                         $"LastRecord TEXT NOT NULL DEFAULT '', Enabled TEXT NOT NULL DEFAULT '1');";
             Write(SqlCommand);
 
             // Миграция уже существующих баз: CREATE TABLE IF NOT EXISTS не добавляет колонки.
@@ -88,7 +111,7 @@ namespace AlcoBarrier
 
         private void ValidateTable(string table)
         {
-            if (table != InnerTable && table != AlcoTable)
+            if (table != InnerTable && table != AlcoTable && table != AlcoDevicesTable)
                 throw new ArgumentException($"Unknown table: {table}", nameof(table));
         }
 
@@ -265,6 +288,139 @@ namespace AlcoBarrier
         public void SetAlcoLastRecord(string value)
         {
             Write($"UPDATE {InnerTable} SET AlcoLastRecord = @value WHERE id = 1;",
+                ("@value", value ?? string.Empty));
+        }
+
+        /// <summary>
+        /// Переносит старую единственную настройку setAlco в alco_devices.
+        /// Чекпоинт достаётся первому устройству.
+        /// </summary>
+        public void EnsureAlcoDevices()
+        {
+            if (GetCountId(AlcoDevicesTable) > 0)
+                return;
+
+            List<string[]> old = ReadListArray($"SELECT IpAddress FROM {AlcoTable} ORDER BY id;");
+            if (old.Count == 0)
+                return;
+
+            string checkpoint = GetAlcoLastRecord();
+
+            for (int i = 0; i < old.Count; i++)
+            {
+                string ip = old[i].Length > 0 ? old[i][0] : null;
+                if (string.IsNullOrWhiteSpace(ip))
+                    continue;
+
+                Write(
+                    $"INSERT OR IGNORE INTO {AlcoDevicesTable} " +
+                    "(IpAddress, Name, LastRecord, Enabled) VALUES (@ip, NULL, @last, '1');",
+                    ("@ip", ip.Trim()),
+                    ("@last", i == 0 ? checkpoint : string.Empty));
+            }
+
+            Logger.Info($"settings.db: алкотестеры перенесены в {AlcoDevicesTable}");
+        }
+
+        /// <summary>Включённые устройства в порядке добавления.</summary>
+        public List<AlcoDeviceSetting> GetAlcoDevices()
+        {
+            var devices = new List<AlcoDeviceSetting>();
+
+            foreach (string[] row in ReadListArray(
+                         $"SELECT IpAddress, Name, LastRecord FROM {AlcoDevicesTable} " +
+                         "WHERE Enabled <> '0' ORDER BY id;"))
+            {
+                devices.Add(new AlcoDeviceSetting
+                {
+                    IpAddress = row.Length > 0 ? row[0] : string.Empty,
+                    Name = row.Length > 1 ? row[1] : string.Empty,
+                    LastRecord = row.Length > 2 ? row[2] : string.Empty
+                });
+            }
+
+            return devices;
+        }
+
+        /// <summary>
+        /// Сохраняет список устройств. Удалённые устройства не удаляются физически,
+        /// а помечаются Enabled='0', поэтому их чекпоинт сохраняется для возврата.
+        /// </summary>
+        public void SaveAlcoDevices(IList<AlcoDeviceSetting> devices)
+        {
+            var existing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string[] row in ReadListArray(
+                         $"SELECT IpAddress FROM {AlcoDevicesTable};"))
+            {
+                if (row.Length > 0)
+                    existing.Add(row[0]);
+            }
+
+            var requested = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            ExecuteInTransaction(connection =>
+            {
+                foreach (AlcoDeviceSetting device in devices)
+                {
+                    string ip = (device.IpAddress ?? string.Empty).Trim();
+                    if (ip.Length == 0)
+                        continue;
+
+                    requested.Add(ip);
+                    string name = string.IsNullOrWhiteSpace(device.Name) ? null : device.Name.Trim();
+
+                    using (var command = connection.CreateCommand())
+                    {
+                        if (existing.Contains(ip))
+                        {
+                            command.CommandText =
+                                $"UPDATE {AlcoDevicesTable} SET Name = @name, Enabled = '1' " +
+                                "WHERE IpAddress = @ip;";
+                        }
+                        else
+                        {
+                            command.CommandText =
+                                $"INSERT INTO {AlcoDevicesTable} " +
+                                "(IpAddress, Name, LastRecord, Enabled) " +
+                                "VALUES (@ip, @name, '', '1');";
+                        }
+
+                        command.Parameters.AddWithValue("@ip", ip);
+                        command.Parameters.AddWithValue("@name", (object)name ?? DBNull.Value);
+                        command.ExecuteNonQuery();
+                    }
+                }
+
+                foreach (string ip in existing)
+                {
+                    if (requested.Contains(ip))
+                        continue;
+
+                    using (var command = connection.CreateCommand())
+                    {
+                        command.CommandText =
+                            $"UPDATE {AlcoDevicesTable} SET Enabled = '0' WHERE IpAddress = @ip;";
+                        command.Parameters.AddWithValue("@ip", ip);
+                        command.ExecuteNonQuery();
+                    }
+                }
+            });
+        }
+
+        public string GetAlcoDeviceCheckpoint(string ipAddress)
+        {
+            string[] res = Read(
+                $"SELECT LastRecord FROM {AlcoDevicesTable} WHERE IpAddress = @ip LIMIT 1;",
+                ("@ip", ipAddress));
+
+            return res == null || res[0] == null ? string.Empty : res[0].Trim();
+        }
+
+        public void SetAlcoDeviceCheckpoint(string ipAddress, string value)
+        {
+            Write(
+                $"UPDATE {AlcoDevicesTable} SET LastRecord = @value WHERE IpAddress = @ip;",
+                ("@ip", ipAddress),
                 ("@value", value ?? string.Empty));
         }
 

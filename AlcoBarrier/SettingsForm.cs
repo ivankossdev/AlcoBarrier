@@ -1,7 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
 using System.Windows.Forms;
 
 namespace AlcoBarrier
@@ -25,7 +28,11 @@ namespace AlcoBarrier
             Visible = false
         };
         private readonly TextBox _key = new TextBox { UseSystemPasswordChar = true };
-        private readonly TextBox _ipAlco = new TextBox();
+        private readonly ListBox _alcoList = new ListBox { Height = 70, IntegralHeight = false };
+        private readonly TextBox _alcoIp = new TextBox();
+        private readonly TextBox _alcoName = new TextBox();
+        private readonly Button _addAlco = new Button { Text = "Добавить", Width = 100, Height = 26 };
+        private readonly Button _removeAlco = new Button { Text = "Удалить выбранный", Width = 150, Height = 26 };
         private readonly TextBox _syncMinutes = new TextBox();
         private readonly TextBox _gridRows = new TextBox();
         private readonly TextBox _logRetentionDays = new TextBox();
@@ -60,7 +67,7 @@ namespace AlcoBarrier
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.CenterParent;
             AutoScaleMode = AutoScaleMode.Font;
-            ClientSize = new Size(620, 490);
+            ClientSize = new Size(620, 610);
 
             var table = new TableLayoutPanel
             {
@@ -77,7 +84,23 @@ namespace AlcoBarrier
             AddRow(table, "Пароль:", _password);
             AddRow(table, string.Empty, _authHint);
             AddRow(table, "API-KEY:", _key);
-            AddRow(table, "IP алкотестера:", _ipAlco);
+            AddRow(table, "Алкотестеры:", _alcoList);
+            AddRow(table, "IP устройства:", _alcoIp);
+            AddRow(table, "Имя (необязательно):", _alcoName);
+
+            var alcoButtons = new FlowLayoutPanel
+            {
+                AutoSize = true,
+                WrapContents = false,
+                FlowDirection = FlowDirection.LeftToRight
+            };
+            alcoButtons.Controls.Add(_addAlco);
+            alcoButtons.Controls.Add(_removeAlco);
+            AddRow(table, string.Empty, alcoButtons);
+
+            _addAlco.Click += (s, e) => AddAlcoDevice();
+            _removeAlco.Click += (s, e) => RemoveAlcoDevice();
+
             AddRow(table, "Синхронизация, минуты (0 — только при старте):", _syncMinutes);
             AddRow(table, "Строк в таблице замеров:", _gridRows);
             AddRow(table, "Хранить логи, дней (0 — не удалять):", _logRetentionDays);
@@ -87,7 +110,8 @@ namespace AlcoBarrier
 
             var hint = new Label
             {
-                Text = "Каталог данных применяется после перезапуска приложения.",
+                Text = "Каталог данных применяется после перезапуска. " +
+                       "Список алкотестеров — сразу после сохранения.",
                 AutoSize = true,
                 ForeColor = SystemColors.GrayText,
                 Padding = new Padding(12, 0, 12, 0)
@@ -167,8 +191,9 @@ namespace AlcoBarrier
                 }
             }
 
-            string[] alco = _settings.GetSettingString(_settings.AlcoTable);
-            _ipAlco.Text = alco != null && alco.Length > 0 ? alco[0] ?? string.Empty : string.Empty;
+            _alcoList.Items.Clear();
+            foreach (AlcoDeviceSetting device in _settings.GetAlcoDevices())
+                _alcoList.Items.Add(device);
 
             _syncMinutes.Text = _settings.GetSyncMinutes().ToString(CultureInfo.InvariantCulture);
             _gridRows.Text = _settings.GetGridRowsLimit().ToString(CultureInfo.InvariantCulture);
@@ -176,6 +201,50 @@ namespace AlcoBarrier
             _dataPath.Text = _settings.GetDataPath();
             _syncDeviceClock.Checked = _settings.GetSyncDeviceClock();
             _autostart.Checked = _settings.GetAutostart();
+        }
+
+        private void AddAlcoDevice()
+        {
+            string ip = _alcoIp.Text.Trim();
+            if (!IPAddress.TryParse(ip, out IPAddress parsed) ||
+                parsed.AddressFamily != AddressFamily.InterNetwork)
+            {
+                ShowError("Введите корректный IPv4-адрес алкотестера.");
+                return;
+            }
+
+            foreach (object item in _alcoList.Items)
+            {
+                if (item is AlcoDeviceSetting existing &&
+                    string.Equals(existing.IpAddress, ip, StringComparison.OrdinalIgnoreCase))
+                {
+                    ShowError("Такой IP уже добавлен.");
+                    return;
+                }
+            }
+
+            var device = new AlcoDeviceSetting
+            {
+                IpAddress = ip,
+                Name = string.IsNullOrWhiteSpace(_alcoName.Text) ? null : _alcoName.Text.Trim()
+            };
+
+            _alcoList.Items.Add(device);
+            _alcoList.SelectedIndex = _alcoList.Items.Count - 1;
+            _alcoIp.Clear();
+            _alcoName.Clear();
+            _alcoIp.Focus();
+        }
+
+        private void RemoveAlcoDevice()
+        {
+            if (_alcoList.SelectedIndex < 0)
+            {
+                ShowError("Выберите алкотестер в списке.");
+                return;
+            }
+
+            _alcoList.Items.RemoveAt(_alcoList.SelectedIndex);
         }
 
         private void Save_Click(object sender, EventArgs e)
@@ -187,10 +256,16 @@ namespace AlcoBarrier
                 return;
             }
 
-            string ipAlco = _ipAlco.Text.Trim();
-            if (ipAlco.Length == 0)
+            var alcoDevices = new List<AlcoDeviceSetting>();
+            foreach (object item in _alcoList.Items)
             {
-                ShowError("Укажите IP алкотестера.");
+                if (item is AlcoDeviceSetting device)
+                    alcoDevices.Add(device);
+            }
+
+            if (alcoDevices.Count == 0)
+            {
+                ShowError("Добавьте хотя бы один алкотестер.");
                 return;
             }
 
@@ -255,7 +330,7 @@ namespace AlcoBarrier
                     logRetentionDays.ToString(CultureInfo.InvariantCulture),
                     _syncDeviceClock.Checked ? "1" : "0");
 
-                _settings.ReWriteSettingsAlco(_settings.AlcoTable, ipAlco);
+                _settings.SaveAlcoDevices(alcoDevices);
 
                 Autostart.Apply(_autostart.Checked);
                 Logger.Info("Настройки сохранены из диалога");

@@ -65,6 +65,7 @@ internal static class XmlParserHarness
         EventsIdempotencyTests();
         AuditTests();
         BasicAuthTests();
+        AlcoDevicesTests();
         SettingsTests();
         LogRetentionTests();
         LogRotationTests();
@@ -764,30 +765,37 @@ internal static class XmlParserHarness
 
             string[] row = { "2026-12-02", "13:00:00", "0.10 мг/л", "Тест", "40452" };
 
-            Check("48. loguser: первая запись вставлена", log.WriteRow(row, "100"));
-            Check("48a. loguser: дубль MemAddr не вставляется", !log.WriteRow(row, "100"));
+            Check("48. loguser: первая запись вставлена",
+                log.WriteRow(row, "100", "192.168.0.121"));
+            Check("48a. loguser: дубль MemAddr того же устройства не вставляется",
+                !log.WriteRow(row, "100", "192.168.0.121"));
             Check("48b. loguser: после дубля одна строка", log.CountRows() == 1);
             Check("48c. loguser: другой MemAddr вставляется",
-                log.WriteRow(row, "101") && log.CountRows() == 2);
+                log.WriteRow(row, "101", "192.168.0.121") && log.CountRows() == 2);
+            Check("48i. loguser: тот же MemAddr на другом устройстве разрешён",
+                log.WriteRow(row, "100", "192.168.0.122") && log.CountRows() == 3);
             Check("48d. loguser: записи без MemAddr не блокируются уникальностью",
-                log.WriteRow(row) && log.WriteRow(row) && log.CountRows() == 4);
+                log.WriteRow(row) && log.WriteRow(row) && log.CountRows() == 5);
             Check("48f. loguser: старые дубли удаляются, новые с MemAddr остаются",
-                log.DedupeLegacyRows() == 1 && log.CountRows() == 3);
+                log.DedupeLegacyRows() == 1 && log.CountRows() == 4);
 
             var readRows = log.ReadRows();
             bool hasMemAddr = false;
             foreach (string[] readRow in readRows)
             {
-                if (readRow.Length >= 6 && readRow[5] == "100")
+                if (readRow.Length >= 7 && readRow[5] == "100" &&
+                    readRow[6] == "192.168.0.121")
+                {
                     hasMemAddr = true;
+                }
             }
 
-            Check("48g. loguser: окно получает memaddr и записи",
-                readRows.Count == 3 && hasMemAddr,
+            Check("48g. loguser: окно получает memaddr, устройство и записи",
+                readRows.Count == 4 && hasMemAddr,
                 $"rows={readRows.Count}");
 
             Check("48h. loguser: выбор дня фильтрует записи",
-                log.ReadRows("2026-12-02").Count == 3 &&
+                log.ReadRows("2026-12-02").Count == 4 &&
                 log.ReadRows("2026-12-01").Count == 0 &&
                 log.ReadDays().Count == 1);
             Check("48e. MemAddr извлекается из getLog",
@@ -901,6 +909,70 @@ internal static class XmlParserHarness
             !BasicAuth.TryParseHeader("", out _, out _));
     }
 
+    private static void AlcoDevicesTests()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "alcobarrier-devices-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+
+        try
+        {
+            var raw = new RawDb("settings") { Path = dir };
+            raw.Exec("CREATE TABLE setInner (id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, IpInnerage TEXT NOT NULL, " +
+                     "authorization TEXT NOT NULL, key TEXT NOT NULL, BlockHour TEXT NOT NULL, BlockMinute TEXT NOT NULL);");
+            raw.Exec("INSERT INTO setInner (IpInnerage, authorization, key, BlockHour, BlockMinute) " +
+                     "VALUES ('127.0.0.1', '', '', '0', '5');");
+            raw.Exec("CREATE TABLE setAlco (id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT, IpAddress TEXT NOT NULL);");
+            raw.Exec("INSERT INTO setAlco (IpAddress) VALUES ('192.168.0.121');");
+
+            var settings = new SettingsDB("settings") { Path = dir };
+            settings.CreateDB();
+            settings.SetAlcoLastRecord("777");
+            settings.EnsureAlcoDevices();
+
+            var devices = settings.GetAlcoDevices();
+            Check("52. устройства: старый IP перенесён с чекпоинтом",
+                devices.Count == 1 &&
+                devices[0].IpAddress == "192.168.0.121" &&
+                devices[0].LastRecord == "777",
+                devices.Count == 1 ? $"{devices[0].IpAddress}/{devices[0].LastRecord}" : "empty");
+
+            settings.SaveAlcoDevices(new List<AlcoDeviceSetting>
+            {
+                new AlcoDeviceSetting { IpAddress = "192.168.0.121", Name = "Проходная" },
+                new AlcoDeviceSetting { IpAddress = "192.168.0.122", Name = "Склад" }
+            });
+
+            devices = settings.GetAlcoDevices();
+            Check("52a. устройства: добавлен второй IP и имя",
+                devices.Count == 2 && devices[1].IpAddress == "192.168.0.122" &&
+                devices[1].Name == "Склад",
+                $"devices={devices.Count}");
+
+            settings.SaveAlcoDevices(new List<AlcoDeviceSetting>
+            {
+                new AlcoDeviceSetting { IpAddress = "192.168.0.122", Name = "Склад" }
+            });
+
+            Check("52b. устройства: удалённый IP скрыт, чекпоинт сохранён",
+                settings.GetAlcoDevices().Count == 1 &&
+                settings.GetAlcoDeviceCheckpoint("192.168.0.121") == "777");
+
+            settings.SaveAlcoDevices(new List<AlcoDeviceSetting>
+            {
+                new AlcoDeviceSetting { IpAddress = "192.168.0.121", Name = "Проходная" },
+                new AlcoDeviceSetting { IpAddress = "192.168.0.122", Name = "Склад" }
+            });
+
+            Check("52c. устройства: возвращённый IP сохраняет чекпоинт",
+                settings.GetAlcoDevices().Count == 2 &&
+                settings.GetAlcoDeviceCheckpoint("192.168.0.121") == "777");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
     private static void SettingsTests()
     {
         string dir = Path.Combine(Path.GetTempPath(), "alcobarrier-settings-" + Guid.NewGuid().ToString("N"));
@@ -1004,7 +1076,7 @@ internal static class XmlParserHarness
             legacy.WriteRow(new[] { currentMonth + "-01", "11:00:00", "0.20 мг/л", "Пётр", "2222" });
 
             Type storeType = typeof(LogUsersDB).Assembly.GetType("AlcoBarrier.LogUsersStore", true);
-            object store = Activator.CreateInstance(storeType, new object[] { dir });
+            object store = Activator.CreateInstance(storeType, new object[] { dir, null });
             MethodInfo write = storeType.GetMethod("WriteRow", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
 
             Check("28. старая loguser.db разложена по месяцам",
@@ -1025,7 +1097,8 @@ internal static class XmlParserHarness
             write.Invoke(store, new object[]
             {
                 new[] { currentMonth + "-02", "12:00:00", "0.00 мг/л", "Пётр", "2222" },
-                "200"
+                "200",
+                null
             });
 
             Check("28c. новый замер пишется в текущий месяц",

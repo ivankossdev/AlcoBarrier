@@ -22,59 +22,78 @@ namespace AlcoBarrier
                 $"promille TEXT NOT NULL, " +
                 $"user TEXT," +
                 $"cardnum TEXT NOT NULL, " +
-                $"memaddr TEXT);";
+                $"memaddr TEXT, " +
+                $"device_ip TEXT);";
             Write(SqlCommand);
 
             EnsureMemAddrColumn();
+            EnsureDeviceColumn(null);
 
             Write("CREATE INDEX IF NOT EXISTS idx_loguser_date ON loguser(date);");
             Write("CREATE INDEX IF NOT EXISTS idx_loguser_cardnum ON loguser(cardnum);");
-
-            // MemAddr — стабильный адрес записи в памяти устройства. Уникальный
-            // индекс делает повторную обработку идемпотентной. NULL (старые
-            // записи) не участвует в уникальности.
-            Write("CREATE UNIQUE INDEX IF NOT EXISTS ux_loguser_memaddr " +
-                  "ON loguser(memaddr) WHERE memaddr IS NOT NULL;");
 
             return $"База данных {NameDataBase} создана \n";
         }
 
         private void EnsureMemAddrColumn()
         {
-            List<string[]> columns = ReadListArray("PRAGMA table_info(loguser);");
-            foreach (string[] column in columns)
-            {
-                if (column.Length > 1 &&
-                    string.Equals(column[1], "memaddr", StringComparison.OrdinalIgnoreCase))
-                {
-                    return;
-                }
-            }
+            if (HasColumn("memaddr"))
+                return;
 
             Write("ALTER TABLE loguser ADD COLUMN memaddr TEXT;");
             Logger.Info("loguser: добавлена колонка memaddr");
         }
 
         /// <summary>
+        /// Добавляет device_ip и переводит уникальность с memaddr на пару
+        /// (device_ip, memaddr). defaultDeviceIp заполняет старые записи, у которых
+        /// источник ещё не был известен.
+        /// </summary>
+        public void EnsureDeviceColumn(string defaultDeviceIp)
+        {
+            if (!HasColumn("device_ip"))
+            {
+                Write("ALTER TABLE loguser ADD COLUMN device_ip TEXT;");
+                Logger.Info("loguser: добавлена колонка device_ip");
+            }
+
+            if (!string.IsNullOrWhiteSpace(defaultDeviceIp))
+            {
+                Write("UPDATE loguser SET device_ip = @ip WHERE device_ip IS NULL;",
+                    ("@ip", defaultDeviceIp.Trim()));
+            }
+
+            // Старый индекс уникальности memaddr мешает одинаковым MemAddr
+            // на разных устройствах.
+            Write("DROP INDEX IF EXISTS ux_loguser_memaddr;");
+            Write("CREATE UNIQUE INDEX IF NOT EXISTS ux_loguser_device_memaddr " +
+                  "ON loguser(device_ip, memaddr) " +
+                  "WHERE memaddr IS NOT NULL AND device_ip IS NOT NULL;");
+        }
+
+        /// <summary>
         /// Пишет замер. Возвращает false, если запись с таким MemAddr уже есть
         /// (повторная обработка после сбоя чекпоинта).
         /// </summary>
-        public bool WriteRow(string[] rows, string memaddr = null)
+        public bool WriteRow(string[] rows, string memaddr = null, string deviceIp = null)
         {
             // ИЗМЕНЕНО (пункт 4): замер может прийти без кода карты (устройство не передало
             // Wiegand-код). Колонка cardnum объявлена NOT NULL, поэтому, как и раньше,
             // для таких записей сохраняем "0".
             string addr = string.IsNullOrWhiteSpace(memaddr) ? null : memaddr.Trim();
+            string device = string.IsNullOrWhiteSpace(deviceIp) ? null : deviceIp.Trim();
 
             int affected = WriteCount(
-                "INSERT OR IGNORE INTO loguser (date, time, promille, user, cardnum, memaddr) " +
-                "VALUES (@date, @time, @promille, @user, @cardnum, @memaddr)",
+                "INSERT OR IGNORE INTO loguser " +
+                "(date, time, promille, user, cardnum, memaddr, device_ip) " +
+                "VALUES (@date, @time, @promille, @user, @cardnum, @memaddr, @device);",
                 ("@date", rows[0]),
                 ("@time", rows[1]),
                 ("@promille", rows[2]),
                 ("@user", rows[3]),
                 ("@cardnum", rows[4] ?? "0"),
-                ("@memaddr", addr));
+                ("@memaddr", addr),
+                ("@device", device));
 
             return affected > 0;
         }
@@ -85,9 +104,10 @@ namespace AlcoBarrier
         /// </summary>
         public List<string[]> ReadRows(string day = null)
         {
-            string memaddr = HasMemAddrColumn() ? "memaddr" : "'' AS memaddr";
+            string memaddr = HasColumn("memaddr") ? "memaddr" : "'' AS memaddr";
+            string device = HasColumn("device_ip") ? "device_ip" : "'' AS device_ip";
             string filter = string.IsNullOrWhiteSpace(day) ? string.Empty : " WHERE date = @day";
-            string sql = "SELECT date, time, promille, user, cardnum, " + memaddr +
+            string sql = "SELECT date, time, promille, user, cardnum, " + memaddr + ", " + device +
                          " FROM loguser" + filter +
                          " ORDER BY date DESC, time DESC, id DESC;";
 
@@ -110,12 +130,12 @@ namespace AlcoBarrier
             return days;
         }
 
-        private bool HasMemAddrColumn()
+        private bool HasColumn(string name)
         {
             foreach (string[] column in ReadListArray("PRAGMA table_info(loguser);"))
             {
                 if (column.Length > 1 &&
-                    string.Equals(column[1], "memaddr", StringComparison.OrdinalIgnoreCase))
+                    string.Equals(column[1], name, StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
                 }

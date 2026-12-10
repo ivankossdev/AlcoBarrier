@@ -16,14 +16,16 @@ namespace AlcoBarrier
         private const string BaseName = "loguser";
 
         private readonly string _dataPath;
+        private readonly string _legacyDeviceIp;
         private readonly object _lock = new object();
 
         private string _currentMonth;
         private LogUsersDB _current;
 
-        public LogUsersStore(string dataPath)
+        public LogUsersStore(string dataPath, string legacyDeviceIp = null)
         {
             _dataPath = dataPath;
+            _legacyDeviceIp = string.IsNullOrWhiteSpace(legacyDeviceIp) ? null : legacyDeviceIp.Trim();
 
             MigrateLegacyDatabase();
             EnsureCurrentMonth();
@@ -42,14 +44,14 @@ namespace AlcoBarrier
             }
         }
 
-        public bool WriteRow(string[] rows, string memaddr = null)
+        public bool WriteRow(string[] rows, string memaddr = null, string deviceIp = null)
         {
             lock (_lock)
             {
                 // Проверка на каждом замере: приложение может работать без перезапуска
                 // несколько месяцев, база должна переключиться сама.
                 EnsureCurrentMonth();
-                return _current.WriteRow(rows, memaddr);
+                return _current.WriteRow(rows, memaddr, deviceIp);
             }
         }
 
@@ -146,6 +148,7 @@ namespace AlcoBarrier
 
             var database = new LogUsersDB(BaseName + "-" + month) { Path = _dataPath };
             database.CreateDB();
+            database.EnsureDeviceColumn(_legacyDeviceIp);
             database.DedupeLegacyRows();
 
             _current = database;
@@ -172,6 +175,7 @@ namespace AlcoBarrier
                     {
                         var archive = new LogUsersDB(name) { Path = _dataPath };
                         archive.CreateDB();
+                        archive.EnsureDeviceColumn(_legacyDeviceIp);
                         archive.DedupeLegacyRows();
                     }
                     catch (Exception ex)
