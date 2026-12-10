@@ -67,6 +67,35 @@ namespace AlcoBarrier
         }
 
         /// <summary>
+        /// Тихая проверка доступности для watchdog: null — успех, иначе текст ошибки.
+        /// В отличие от GetSystemInfo не пишет предупреждение на каждую проверку.
+        /// </summary>
+        public async Task<string> CheckAvailabilityAsync(CancellationToken token)
+        {
+            try
+            {
+                token.ThrowIfCancellationRequested();
+
+                using (HttpResponseMessage response = await client.GetAsync(
+                           $"http://{IpAddress}/restApi/v2/SystemInfo", token))
+                {
+                    if (response.IsSuccessStatusCode)
+                        return null;
+
+                    return $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}";
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception e)
+            {
+                return e.Message;
+            }
+        }
+
+        /// <summary>
         /// Загружает сотрудников из Innerage и разбирает ответ.
         /// Возвращает null только при сетевой ошибке/не-2xx: тогда синхронизация
         /// не выполняется и локальная база остаётся прежней (пункт 1).

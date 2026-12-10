@@ -61,6 +61,7 @@ internal static class XmlParserHarness
         DeviceEventTests();
         AmbiguityTests();
         AlcoClockTests();
+        WatchdogServiceTests();
         LogUserIdempotencyTests();
         EventsIdempotencyTests();
         AuditTests();
@@ -751,6 +752,44 @@ internal static class XmlParserHarness
         Check("47e. ответ setTime проверяется",
             AlcoClockSync.IsSetTimeSuccess("{\"Result\":\"Ok\"}") &&
             !AlcoClockSync.IsSetTimeSuccess("{\"Result\":\"Error\"}"));
+    }
+
+    private static void WatchdogServiceTests()
+    {
+        bool online = false;
+        string checkpoint = string.Empty;
+        bool healthConnected = false;
+        int healthFailures = -1;
+
+        var service = new AlcoPollingService(
+            (request, token) =>
+            {
+                if (!online)
+                    throw new Exception("offline");
+                return Task.FromResult("{\"LastRecord\":{\"MemAddr\":10}}");
+            },
+            () => checkpoint,
+            value => checkpoint = value,
+            (json, token) => Task.CompletedTask,
+            (milliseconds, token) => Task.CompletedTask,
+            _ => { },
+            _ => { },
+            (connected, failures) =>
+            {
+                healthConnected = connected;
+                healthFailures = failures;
+            });
+
+        service.PollOnceAsync(CancellationToken.None).GetAwaiter().GetResult();
+        Check("53. watchdog: ошибка опроса даёт offline",
+            !healthConnected && healthFailures == 1,
+            $"connected={healthConnected}, failures={healthFailures}");
+
+        online = true;
+        service.PollOnceAsync(CancellationToken.None).GetAwaiter().GetResult();
+        Check("53a. watchdog: успешный опрос восстанавливает online",
+            healthConnected && healthFailures == 0 && checkpoint == "10",
+            $"connected={healthConnected}, failures={healthFailures}, checkpoint={checkpoint}");
     }
 
     private static void LogUserIdempotencyTests()

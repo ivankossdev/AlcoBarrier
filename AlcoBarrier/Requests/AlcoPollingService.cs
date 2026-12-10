@@ -30,9 +30,11 @@ namespace AlcoBarrier
         private readonly Func<int, CancellationToken, Task> _delay;
         private readonly Action<string> _info;
         private readonly Action<string> _warning;
+        private readonly Action<bool, int> _health;
 
         private int _consecutiveFailures;
         private bool _catchUpFailureLogged;
+        private bool _healthOnlineReported;
 
         public AlcoPollingService(
             Func<string, CancellationToken, Task<string>> send,
@@ -41,7 +43,8 @@ namespace AlcoBarrier
             Func<string, CancellationToken, Task> processRecord,
             Func<int, CancellationToken, Task> delay,
             Action<string> info = null,
-            Action<string> warning = null)
+            Action<string> warning = null,
+            Action<bool, int> health = null)
         {
             _send = send ?? throw new ArgumentNullException(nameof(send));
             _getCheckpoint = getCheckpoint ?? throw new ArgumentNullException(nameof(getCheckpoint));
@@ -50,6 +53,7 @@ namespace AlcoBarrier
             _delay = delay ?? throw new ArgumentNullException(nameof(delay));
             _info = info ?? Logger.Info;
             _warning = warning ?? Logger.Warning;
+            _health = health;
         }
 
         /// <summary>Текущее число подряд идущих неудачных опросов.</summary>
@@ -70,6 +74,8 @@ namespace AlcoBarrier
                 catch (Exception ex)
                 {
                     _consecutiveFailures++;
+                    _healthOnlineReported = false;
+                    _health?.Invoke(false, _consecutiveFailures);
                     if (_consecutiveFailures == 1)
                         _warning($"AlcoPolling: ошибка опроса: {ex.Message}");
                 }
@@ -235,11 +241,19 @@ namespace AlcoBarrier
 
             _consecutiveFailures = 0;
             _catchUpFailureLogged = false;
+
+            if (!_healthOnlineReported)
+            {
+                _healthOnlineReported = true;
+                _health?.Invoke(true, 0);
+            }
         }
 
         private bool Fail(string message)
         {
             _consecutiveFailures++;
+            _healthOnlineReported = false;
+            _health?.Invoke(false, _consecutiveFailures);
             if (_consecutiveFailures == 1)
                 _warning(message);
             return false;

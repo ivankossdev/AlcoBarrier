@@ -42,7 +42,16 @@ namespace AlcoBarrier
         private readonly System.Windows.Forms.Timer _syncTimer = new System.Windows.Forms.Timer();
         private readonly System.Windows.Forms.Timer _logRetentionTimer = new System.Windows.Forms.Timer();
         private readonly System.Windows.Forms.Timer _clockSyncTimer = new System.Windows.Forms.Timer();
+        private readonly System.Windows.Forms.Timer _watchdogTimer = new System.Windows.Forms.Timer();
         private int _clockSyncBusy;
+        private int _watchdogBusy;
+        private readonly Dictionary<string, bool> _alcoOnline =
+            new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, int> _alcoFailures =
+            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        private bool? _innerageOnline;
+        private int _innerageFailures;
+        private string _innerageError;
 
         private static readonly TimeSpan ClockSyncNormalInterval = TimeSpan.FromHours(24);
         private static readonly TimeSpan ClockSyncRetryInterval = TimeSpan.FromMinutes(10);
@@ -155,6 +164,7 @@ namespace AlcoBarrier
                 });
             }
 
+            SyncWatchdogDeviceList();
             UpdateAlcoStatus();
 
             // ДОБАВЛЕНО (P2.4): MyJson ищет карты в employees.db каталога данных,
@@ -209,6 +219,7 @@ namespace AlcoBarrier
                 StartSyncTimer(_syncMinutes);
                 StartPolling(token);
                 StartClockSync(token);
+                StartWatchdog(token);
             }
         }
 
@@ -491,7 +502,9 @@ namespace AlcoBarrier
                     (result, ct) => ProcessRecordAsync(result, context, ct),
                     (ms, ct) => Task.Delay(ms, ct),
                     info: message => Logger.Info($"[{context.IpAddress}] {message}"),
-                    warning: message => Logger.Warning($"[{context.IpAddress}] {message}"));
+                    warning: message => Logger.Warning($"[{context.IpAddress}] {message}"),
+                    health: (connected, failures) =>
+                        ReportAlcoHealth(context.IpAddress, connected, failures));
 
                 _ = polling.RunAsync(context.Cts.Token);
             }
@@ -543,18 +556,272 @@ namespace AlcoBarrier
 
             UpdateAlcoStatus();
             StartPolling(_cts.Token);
+            SyncWatchdogDeviceList();
 
             Logger.Info($"Алкотестеры: опрос перезапущен, устройств: {_alcoDevices.Count}");
         }
 
         private void UpdateAlcoStatus()
         {
-            if (toolStripStatusLabel2 == null)
+            UpdateConnectionStatus();
+        }
+
+        private void StartWatchdog(CancellationToken token)
+        {
+            _watchdogTimer.Interval = 30000;
+            _watchdogTimer.Tick += WatchdogTimer_Tick;
+            _watchdogTimer.Start();
+
+            _ = CheckInnerageAsync(token);
+        }
+
+        private async void WatchdogTimer_Tick(object sender, EventArgs e)
+        {
+            try
+            {
+                await CheckInnerageAsync(_cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                Logger.Error("Watchdog timer error", ex);
+            }
+        }
+
+        private async Task CheckInnerageAsync(CancellationToken token)
+        {
+            if (Interlocked.Exchange(ref _watchdogBusy, 1) != 0)
                 return;
 
-            toolStripStatusLabel2.Text = _alcoDevices.Count == 0
-                ? "Алкотестеры не настроены"
-                : $"Алкотестеров: {_alcoDevices.Count}";
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                string error = await requestInner.CheckAvailabilityAsync(token);
+                UpdateInnerageHealth(error == null, error);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                UpdateInnerageHealth(false, ex.Message);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _watchdogBusy, 0);
+            }
+        }
+
+        private void UpdateInnerageHealth(bool online, string error)
+        {
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(new Action(() => UpdateInnerageHealth(online, error))); }
+                catch { }
+                return;
+            }
+
+            if (online)
+            {
+                bool wasOffline = _innerageOnline == false;
+                _innerageOnline = true;
+                _innerageFailures = 0;
+                _innerageError = null;
+
+                if (wasOffline)
+                {
+                    Logger.Info("Watchdog: Innerage восстановлен");
+                    NotifyWatchdog("Связь с Innerage восстановлена.", false);
+                }
+            }
+            else
+            {
+                _innerageFailures++;
+                _innerageError = error;
+
+                if (_innerageFailures >= 3 && _innerageOnline != false)
+                {
+                    _innerageOnline = false;
+                    Logger.Warning($"Watchdog: Innerage недоступен " +
+                                   $"({_innerageFailures} проверки подряд): {error}");
+                    NotifyWatchdog("Нет связи с Innerage. Проверьте сеть и настройки.", true);
+                }
+            }
+
+            UpdateConnectionStatus();
+        }
+
+        private void ReportAlcoHealth(string ipAddress, bool connected, int failures)
+        {
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(new Action(() => ReportAlcoHealth(ipAddress, connected, failures))); }
+                catch { }
+                return;
+            }
+
+            if (!_alcoDevices.Exists(d =>
+                    string.Equals(d.IpAddress, ipAddress, StringComparison.OrdinalIgnoreCase)))
+            {
+                return;
+            }
+
+            _alcoFailures[ipAddress] = failures;
+            bool known = _alcoOnline.TryGetValue(ipAddress, out bool wasOnline);
+
+            if (connected)
+            {
+                if (known && !wasOnline)
+                {
+                    Logger.Info($"Watchdog: алкотестер {ipAddress} восстановлен");
+                    NotifyWatchdog($"Связь с алкотестером {ipAddress} восстановлена.", false);
+                }
+
+                _alcoOnline[ipAddress] = true;
+            }
+            else if (failures >= 3)
+            {
+                if (!known || wasOnline)
+                {
+                    Logger.Warning($"Watchdog: алкотестер {ipAddress} не отвечает " +
+                                   $"({failures} ошибок подряд)");
+                    NotifyWatchdog($"Нет связи с алкотестером {ipAddress}.", true);
+                }
+
+                _alcoOnline[ipAddress] = false;
+            }
+
+            UpdateConnectionStatus();
+        }
+
+        private void SyncWatchdogDeviceList()
+        {
+            var current = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (AlcoDeviceContext device in _alcoDevices)
+                current.Add(device.IpAddress);
+
+            var stale = new List<string>();
+            foreach (string ip in _alcoOnline.Keys)
+            {
+                if (!current.Contains(ip))
+                    stale.Add(ip);
+            }
+
+            foreach (string ip in stale)
+            {
+                _alcoOnline.Remove(ip);
+                _alcoFailures.Remove(ip);
+            }
+
+            UpdateConnectionStatus();
+        }
+
+        private void UpdateConnectionStatus()
+        {
+            if (IsDisposed)
+                return;
+
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(new Action(UpdateConnectionStatus)); }
+                catch { }
+                return;
+            }
+
+            Color green = Color.FromArgb(198, 239, 206);
+            Color red = Color.FromArgb(255, 199, 206);
+            Color orange = Color.FromArgb(255, 235, 156);
+
+            if (toolStripStatusLabel1 != null)
+            {
+                if (_innerageOnline == true)
+                {
+                    toolStripStatusLabel1.Text = "Innerage: OK";
+                    toolStripStatusLabel1.BackColor = green;
+                    toolStripStatusLabel1.ToolTipText = "Связь с Innerage есть";
+                }
+                else if (_innerageOnline == false)
+                {
+                    toolStripStatusLabel1.Text = "Innerage: нет связи";
+                    toolStripStatusLabel1.BackColor = red;
+                    toolStripStatusLabel1.ToolTipText =
+                        _innerageError ?? "Нет связи с Innerage";
+                }
+                else
+                {
+                    toolStripStatusLabel1.Text = "Innerage: проверка...";
+                    toolStripStatusLabel1.BackColor = orange;
+                    toolStripStatusLabel1.ToolTipText = "Идёт проверка связи";
+                }
+            }
+
+            if (toolStripStatusLabel2 != null)
+            {
+                int total = _alcoDevices.Count;
+                int online = 0;
+                int offline = 0;
+                var details = new List<string>();
+
+                foreach (AlcoDeviceContext device in _alcoDevices)
+                {
+                    string state;
+                    if (!_alcoOnline.TryGetValue(device.IpAddress, out bool isOnline))
+                    {
+                        state = "проверка";
+                    }
+                    else if (isOnline)
+                    {
+                        state = "OK";
+                        online++;
+                    }
+                    else
+                    {
+                        state = "нет связи";
+                        offline++;
+                    }
+
+                    int failures = _alcoFailures.TryGetValue(device.IpAddress, out int count)
+                        ? count
+                        : 0;
+                    details.Add(device.IpAddress + " — " + state +
+                                (failures > 0 ? $" ({failures})" : string.Empty));
+                }
+
+                if (total == 0)
+                {
+                    toolStripStatusLabel2.Text = "Алкотестеры не настроены";
+                    toolStripStatusLabel2.BackColor = red;
+                }
+                else if (online == total)
+                {
+                    toolStripStatusLabel2.Text = $"Алкотестеры: {online}/{total}";
+                    toolStripStatusLabel2.BackColor = green;
+                }
+                else if (offline > 0)
+                {
+                    toolStripStatusLabel2.Text = $"Алкотестеры: {online}/{total} (нет: {offline})";
+                    toolStripStatusLabel2.BackColor = offline == total ? red : orange;
+                }
+                else
+                {
+                    toolStripStatusLabel2.Text = $"Алкотестеры: проверка ({online}/{total})";
+                    toolStripStatusLabel2.BackColor = orange;
+                }
+
+                toolStripStatusLabel2.ToolTipText = string.Join("\n", details);
+            }
+        }
+
+        private void NotifyWatchdog(string message, bool error)
+        {
+            if (IsDisposed)
+                return;
+
+            _notifyIcon?.ShowBalloonTip(5000, "AlcoBarrier — связь", message,
+                error ? ToolTipIcon.Warning : ToolTipIcon.Info);
         }
 
         /// <summary>Обработка одной записи getLog (замер или служебное событие).</summary>
@@ -1176,6 +1443,8 @@ namespace AlcoBarrier
             _logRetentionTimer.Dispose();
             _clockSyncTimer.Stop();
             _clockSyncTimer.Dispose();
+            _watchdogTimer.Stop();
+            _watchdogTimer.Dispose();
 
             if (_notifyIcon != null)
             {
