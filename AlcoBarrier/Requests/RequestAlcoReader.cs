@@ -21,12 +21,12 @@ namespace AlcoBarrier
         private bool _transportErrorLogged;
         private bool _parseErrorLogged;
 
-        public RequestAlcoReader(string ip)
+        public RequestAlcoReader(string ip, TimeSpan? timeout = null)
         {
             IpAddress = ip;
             client = new HttpClient
             {
-                Timeout = TimeSpan.FromSeconds(10)
+                Timeout = timeout ?? TimeSpan.FromSeconds(10)
             };
         }
 

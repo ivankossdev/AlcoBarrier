@@ -62,6 +62,7 @@ internal static class XmlParserHarness
         AmbiguityTests();
         AlcoClockTests();
         WatchdogServiceTests();
+        AlcoMemoryTests();
         LogUserIdempotencyTests();
         EventsIdempotencyTests();
         AuditTests();
@@ -790,6 +791,40 @@ internal static class XmlParserHarness
         Check("53a. watchdog: успешный опрос восстанавливает online",
             healthConnected && healthFailures == 0 && checkpoint == "10",
             $"connected={healthConnected}, failures={healthFailures}, checkpoint={checkpoint}");
+    }
+
+    private static void AlcoMemoryTests()
+    {
+        const string info =
+            "{\"FirstRecord\":{\"MemAddr\":0,\"Date\":\"2000-00-00\"}," +
+            "\"LastRecord\":{\"MemAddr\":16651,\"Date\":\"2026-12-11\"},\"QTY\":16652}";
+        bool parsedInfo = AlcoMemory.TryParseLogInfo(info,
+            out ulong first, out ulong last, out int quantity, out string error);
+
+        Check("54. память: getLogInf разбирается",
+            parsedInfo && first == 0 && last == 16651 && quantity == 16652,
+            error);
+
+        const string records =
+            "{\"Records\":[{\"MemAddr\":16645,\"Date\":\"2026-12-09\",\"Time\":\"16:49:19\"," +
+            "\"Code\":4,\"DescrRU\":\"Получен результат ниже порога\",\"Result\":0.00," +
+            "\"UnitRU\":\"мг/л\",\"WiegandLSB\":4562436}]}";
+        List<AlcoMemoryRecord> parsed = AlcoMemory.ParseRecords(records);
+
+        Check("54a. память: запись getLog разбирается",
+            parsed.Count == 1 &&
+            parsed[0].MemAddr == "16645" &&
+            parsed[0].Date == "2026-12-09" &&
+            parsed[0].Code == "4" &&
+            parsed[0].WiegandLsb == "4562436",
+            parsed.Count == 1 ? parsed[0].MemAddr : "empty");
+
+        string command = AlcoMemory.BuildGetLogCommand(100, 200);
+        Check("54b. память: команда getLog fromAddr",
+            command.Contains("\"Position\":\"fromAddr\"") &&
+            command.Contains("\"MemAddr\":100") &&
+            command.Contains("\"QTY\":200"),
+            command);
     }
 
     private static void LogUserIdempotencyTests()
