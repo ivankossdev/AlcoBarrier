@@ -11,27 +11,42 @@ using System.Windows.Forms;
 namespace AlcoBarrier
 {
     /// <summary>
-    /// Полное чтение памяти выбранного алкотестера (getLogInf + getLog)
-    /// с отображением всех записей и экспортом в CSV.
+    /// Постраничное чтение памяти алкотестера (getLogInf + getLog).
+    /// Первая страница читается сразу, следующие — по кнопке.
     /// </summary>
     internal sealed class AlcoMemoryForm : Form
     {
+        private const int PageSize = 100;
+
         private readonly IList<AlcoDeviceSetting> _devices;
 
         private readonly ComboBox _deviceCombo = new ComboBox
         {
             DropDownStyle = ComboBoxStyle.DropDownList,
-            Width = 240
+            Width = 220
         };
-        private readonly Button _read = new Button { Text = "Читать память", Width = 130, Height = 28 };
-        private readonly Button _cancel = new Button { Text = "Отмена", Width = 90, Height = 28, Enabled = false };
+        private readonly Button _read = new Button { Text = "Читать", Width = 90, Height = 28 };
+        private readonly Button _prev = new Button { Text = "◀ Назад", Width = 90, Height = 28, Enabled = false };
+        private readonly Button _next = new Button { Text = "Вперёд ▶", Width = 100, Height = 28, Enabled = false };
+        private readonly Button _cancel = new Button { Text = "Отмена", Width = 80, Height = 28, Enabled = false };
         private readonly Button _export = new Button { Text = "Экспорт CSV", Width = 110, Height = 28, Enabled = false };
+        private readonly Label _pageLabel = new Label { AutoSize = true, Margin = new Padding(12, 7, 3, 3) };
         private readonly Label _status = new Label { AutoSize = true, ForeColor = SystemColors.GrayText };
         private readonly DataGridView _grid = new DataGridView();
 
-        private List<AlcoMemoryRecord> _records = new List<AlcoMemoryRecord>();
-        private CancellationTokenSource _readCts;
-        private bool _reading;
+        private readonly SortedDictionary<int, List<AlcoMemoryRecord>> _pages =
+            new SortedDictionary<int, List<AlcoMemoryRecord>>();
+        private readonly Dictionary<int, ulong> _pageStart = new Dictionary<int, ulong>();
+
+        private AlcoDeviceSetting _device;
+        private RequestAlcoReader _reader;
+        private CancellationTokenSource _pageCts;
+        private ulong _firstAddress;
+        private ulong _lastAddress;
+        private int _totalRecords;
+        private int _totalPages;
+        private int _currentPage;
+        private bool _busy;
 
         public AlcoMemoryForm(IList<AlcoDeviceSetting> devices)
         {
@@ -51,11 +66,22 @@ namespace AlcoBarrier
             if (_deviceCombo.Items.Count > 0)
                 _deviceCombo.SelectedIndex = 0;
 
-            _read.Click += async (s, e) => await ReadMemoryAsync();
-            _cancel.Click += (s, e) => _readCts?.Cancel();
+            _read.Click += async (s, e) => await StartReadAsync();
+            _prev.Click += async (s, e) => await GoToPageAsync(_currentPage - 1);
+            _next.Click += async (s, e) => await GoToPageAsync(_currentPage + 1);
+            _cancel.Click += (s, e) =>
+            {
+                try { _pageCts?.Cancel(); }
+                catch (ObjectDisposedException) { }
+            };
             _export.Click += (s, e) => ExportCsv();
+            _deviceCombo.SelectedIndexChanged += (s, e) => ResetReading();
 
-            FormClosing += (s, e) => _readCts?.Cancel();
+            FormClosing += (s, e) =>
+            {
+                _pageCts?.Cancel();
+                _reader?.Dispose();
+            };
         }
 
         private void BuildLayout()
@@ -77,10 +103,13 @@ namespace AlcoBarrier
             });
             toolbar.Controls.Add(_deviceCombo);
             toolbar.Controls.Add(_read);
+            toolbar.Controls.Add(_prev);
+            toolbar.Controls.Add(_next);
             toolbar.Controls.Add(_cancel);
             toolbar.Controls.Add(_export);
+            toolbar.Controls.Add(_pageLabel);
             toolbar.Controls.Add(_status);
-            _status.Margin = new Padding(12, 7, 3, 3);
+            _status.Margin = new Padding(8, 7, 3, 3);
 
             _grid.Dock = DockStyle.Fill;
             _grid.ReadOnly = true;
@@ -119,9 +148,9 @@ namespace AlcoBarrier
             });
         }
 
-        private async Task ReadMemoryAsync()
+        private async Task StartReadAsync()
         {
-            if (_reading)
+            if (_busy)
                 return;
 
             if (!(_deviceCombo.SelectedItem is AlcoDeviceSetting device))
@@ -131,121 +160,130 @@ namespace AlcoBarrier
                 return;
             }
 
-            _reading = true;
-            _records = new List<AlcoMemoryRecord>();
-            _readCts = new CancellationTokenSource();
-            CancellationToken token = _readCts.Token;
+            ResetReading();
+            _device = device;
+            _reader = new RequestAlcoReader(device.IpAddress, TimeSpan.FromSeconds(30));
 
-            SetBusy(true);
-            _grid.Rows.Clear();
-            _status.Text = "Чтение памяти...";
+            BeginBusy();
+            _pageCts = new CancellationTokenSource();
+            CancellationToken token = _pageCts.Token;
 
             try
             {
-                using (var reader = new RequestAlcoReader(device.IpAddress, TimeSpan.FromSeconds(30)))
+                _status.Text = "Чтение информации о памяти...";
+                string infoJson = await _reader.GetRequestCmd(
+                    AlcoMemory.BuildGetLogInfCommand(), token);
+
+                if (!AlcoMemory.TryParseLogInfo(infoJson,
+                        out _firstAddress, out _lastAddress, out int quantity, out string infoError))
                 {
-                    string infoJson = await reader.GetRequestCmd(
-                        AlcoMemory.BuildGetLogInfCommand(), token);
-
-                    if (!AlcoMemory.TryParseLogInfo(infoJson,
-                            out ulong first, out ulong last, out int quantity, out string infoError))
-                    {
-                        throw new InvalidOperationException(
-                            "Не удалось прочитать информацию о памяти: " + infoError);
-                    }
-
-                    int expected = quantity > 0
-                        ? quantity
-                        : (int)Math.Min(int.MaxValue, last - first + 1);
-
-                    if (expected > 1000)
-                    {
-                        DialogResult confirmation = MessageBox.Show(this,
-                            $"В памяти устройства {expected} записей.\n" +
-                            "Чтение всех данных может занять несколько минут. Продолжить?",
-                            "AlcoBarrier", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-
-                        if (confirmation != DialogResult.Yes)
-                        {
-                            _status.Text = "Чтение отменено";
-                            return;
-                        }
-                    }
-
-                    ulong address = first;
-                    while (address <= last)
-                    {
-                        token.ThrowIfCancellationRequested();
-
-                        int batch = (int)Math.Min((ulong)AlcoMemory.BatchSize, last - address + 1);
-                        string chunkJson = await reader.GetRequestCmd(
-                            AlcoMemory.BuildGetLogCommand(address, batch), token);
-
-                        List<AlcoMemoryRecord> chunk = AlcoMemory.ParseRecords(chunkJson);
-                        if (chunk.Count == 0)
-                            break;
-
-                        _records.AddRange(chunk);
-                        _status.Text = $"Прочитано: {_records.Count} из {expected}";
-
-                        if (!ulong.TryParse(chunk[chunk.Count - 1].MemAddr,
-                                NumberStyles.Integer, CultureInfo.InvariantCulture,
-                                out ulong lastAddress) || lastAddress < address)
-                        {
-                            break;
-                        }
-
-                        address = lastAddress + 1;
-                    }
+                    throw new InvalidOperationException(
+                        "Не удалось прочитать информацию о памяти: " + infoError);
                 }
 
-                BindRecords();
-                _status.Text = $"Прочитано записей: {_records.Count}";
-                Logger.Info($"Память алкотестера {device.IpAddress}: прочитано записей {_records.Count}");
+                _totalRecords = quantity > 0
+                    ? quantity
+                    : (int)Math.Min(int.MaxValue, _lastAddress - _firstAddress + 1);
+                _totalPages = Math.Max(1, (_totalRecords + PageSize - 1) / PageSize);
+
+                _pageStart[1] = _firstAddress;
+                await LoadPageAsync(1, token);
+                ShowPage(1);
             }
             catch (OperationCanceledException)
             {
-                if (!IsDisposed)
-                {
-                    BindRecords();
-                    _status.Text = $"Чтение отменено, записей: {_records.Count}";
-                }
+                _status.Text = "Чтение отменено";
             }
             catch (Exception ex)
             {
                 Logger.Error($"Память алкотестера {device.IpAddress}: ошибка чтения", ex);
-                if (!IsDisposed)
-                {
-                    BindRecords();
-                    _status.Text = "Ошибка чтения памяти";
-                    MessageBox.Show(this,
-                        "Не удалось прочитать память алкотестера:\n" + ex.Message,
-                        "AlcoBarrier", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                }
+                _status.Text = "Ошибка чтения памяти";
+                MessageBox.Show(this,
+                    "Не удалось прочитать память алкотестера:\n" + ex.Message,
+                    "AlcoBarrier", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
             finally
             {
-                _readCts?.Dispose();
-                _readCts = null;
-                _reading = false;
-
-                if (!IsDisposed)
-                {
-                    SetBusy(false);
-                    _export.Enabled = _records.Count > 0;
-                }
+                _pageCts?.Dispose();
+                _pageCts = null;
+                EndBusy();
             }
         }
 
-        private void BindRecords()
+        private async Task GoToPageAsync(int page)
         {
-            if (IsDisposed)
+            if (_busy || _reader == null)
                 return;
+
+            if (page < 1 || page > _totalPages)
+                return;
+
+            BeginBusy();
+            _pageCts = new CancellationTokenSource();
+            CancellationToken token = _pageCts.Token;
+
+            try
+            {
+                await LoadPageAsync(page, token);
+                ShowPage(page);
+            }
+            catch (OperationCanceledException)
+            {
+                _status.Text = "Чтение страницы отменено";
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"Память алкотестера: ошибка чтения страницы {page}", ex);
+                _status.Text = "Ошибка чтения страницы";
+                MessageBox.Show(this,
+                    "Не удалось прочитать страницу памяти:\n" + ex.Message,
+                    "AlcoBarrier", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            finally
+            {
+                _pageCts?.Dispose();
+                _pageCts = null;
+                EndBusy();
+            }
+        }
+
+        private async Task LoadPageAsync(int page, CancellationToken token)
+        {
+            if (_pages.ContainsKey(page))
+                return;
+
+            if (!_pageStart.TryGetValue(page, out ulong address))
+                throw new InvalidOperationException("Неизвестно начало страницы.");
+
+            _status.Text = $"Загрузка страницы {page} из {_totalPages}...";
+
+            string json = await _reader.GetRequestCmd(
+                AlcoMemory.BuildGetLogCommand(address, PageSize), token);
+            List<AlcoMemoryRecord> records = AlcoMemory.ParseRecords(json);
+
+            if (records.Count == 0)
+                throw new InvalidOperationException("Устройство вернуло пустую страницу.");
+
+            _pages[page] = records;
+
+            if (ulong.TryParse(records[records.Count - 1].MemAddr,
+                    NumberStyles.Integer, CultureInfo.InvariantCulture,
+                    out ulong lastAddress) && lastAddress >= address)
+            {
+                _pageStart[page + 1] = lastAddress + 1;
+            }
+        }
+
+        private void ShowPage(int page)
+        {
+            if (!_pages.TryGetValue(page, out List<AlcoMemoryRecord> records))
+                return;
+
+            _currentPage = page;
 
             _grid.SuspendLayout();
             _grid.Rows.Clear();
-
-            foreach (AlcoMemoryRecord record in _records)
+            foreach (AlcoMemoryRecord record in records)
             {
                 _grid.Rows.Add(
                     record.MemAddr ?? string.Empty,
@@ -258,28 +296,69 @@ namespace AlcoBarrier
                     record.WiegandLsb ?? string.Empty,
                     record.WiegandMsb ?? string.Empty);
             }
-
             _grid.ResumeLayout();
+
+            _pageLabel.Text = $"Стр. {page} из {_totalPages}";
+            _status.Text = $"На странице записей: {records.Count}";
+            _prev.Enabled = page > 1;
+            _next.Enabled = page < _totalPages;
+            _export.Enabled = true;
         }
 
-        private void SetBusy(bool busy)
+        private void ResetReading()
         {
-            _read.Enabled = !busy;
-            _cancel.Enabled = busy;
-            _export.Enabled = !busy && _records.Count > 0;
-            _deviceCombo.Enabled = !busy;
+            if (_busy)
+                return;
+
+            _pageCts?.Cancel();
+            _reader?.Dispose();
+            _reader = null;
+            _device = null;
+            _pages.Clear();
+            _pageStart.Clear();
+            _totalRecords = 0;
+            _totalPages = 0;
+            _currentPage = 0;
+            _grid.Rows.Clear();
+            _pageLabel.Text = string.Empty;
+            _status.Text = string.Empty;
+            _prev.Enabled = false;
+            _next.Enabled = false;
+            _export.Enabled = false;
+        }
+
+        private void BeginBusy()
+        {
+            _busy = true;
+            _read.Enabled = false;
+            _prev.Enabled = false;
+            _next.Enabled = false;
+            _cancel.Enabled = true;
+            _export.Enabled = false;
+            _deviceCombo.Enabled = false;
+        }
+
+        private void EndBusy()
+        {
+            _busy = false;
+            _read.Enabled = true;
+            _cancel.Enabled = false;
+            _deviceCombo.Enabled = true;
+            _prev.Enabled = _currentPage > 1;
+            _next.Enabled = _currentPage > 0 && _currentPage < _totalPages;
+            _export.Enabled = _pages.Count > 0;
         }
 
         private void ExportCsv()
         {
-            if (_records.Count == 0)
+            if (_pages.Count == 0)
             {
                 MessageBox.Show(this, "Нет данных для экспорта.", "AlcoBarrier",
                     MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
 
-            string ip = (_deviceCombo.SelectedItem as AlcoDeviceSetting)?.IpAddress ?? "device";
+            string ip = _device?.IpAddress ?? "device";
 
             using (var dialog = new SaveFileDialog
             {
@@ -299,23 +378,28 @@ namespace AlcoBarrier
                     var builder = new StringBuilder();
                     builder.AppendLine("MemAddr;Дата;Время;Код;Описание;Результат;Ед.;WiegandLSB;WiegandMSB");
 
-                    foreach (AlcoMemoryRecord record in _records)
+                    int exported = 0;
+                    foreach (KeyValuePair<int, List<AlcoMemoryRecord>> page in _pages)
                     {
-                        builder.AppendLine(string.Join(";",
-                            Csv(record.MemAddr),
-                            Csv(record.Date),
-                            Csv(record.Time),
-                            Csv(record.Code),
-                            Csv(record.Description),
-                            Csv(record.Result),
-                            Csv(record.Unit),
-                            Csv(record.WiegandLsb),
-                            Csv(record.WiegandMsb)));
+                        foreach (AlcoMemoryRecord record in page.Value)
+                        {
+                            builder.AppendLine(string.Join(";",
+                                Csv(record.MemAddr),
+                                Csv(record.Date),
+                                Csv(record.Time),
+                                Csv(record.Code),
+                                Csv(record.Description),
+                                Csv(record.Result),
+                                Csv(record.Unit),
+                                Csv(record.WiegandLsb),
+                                Csv(record.WiegandMsb)));
+                            exported++;
+                        }
                     }
 
                     File.WriteAllText(dialog.FileName, builder.ToString(), new UTF8Encoding(true));
-                    _status.Text = $"Экспортировано записей: {_records.Count}";
-                    Logger.Info($"Память алкотестера: экспортировано {_records.Count} записей в {dialog.FileName}");
+                    _status.Text = $"Экспортировано записей: {exported} (страниц: {_pages.Count})";
+                    Logger.Info($"Память алкотестера: экспортировано {exported} записей в {dialog.FileName}");
                 }
                 catch (Exception ex)
                 {
