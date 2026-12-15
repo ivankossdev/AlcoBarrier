@@ -133,6 +133,9 @@
     <Compile Include="AlcoMemoryForm.cs">
       <SubType>Form</SubType>
     </Compile>
+    <Compile Include="AlcoServiceForm.cs">
+      <SubType>Form</SubType>
+    </Compile>
     <Compile Include="LogUserForm.cs">
       <SubType>Form</SubType>
     </Compile>

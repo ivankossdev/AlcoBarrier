@@ -63,6 +63,7 @@ namespace AlcoBarrier
         private bool _trayHintShown;
         private LogUserForm _logUserForm;
         private AlcoMemoryForm _alcoMemoryForm;
+        private AlcoServiceForm _alcoServiceForm;
         private ToolStripStatusLabel _syncStatusLabel;
         private bool _exitRequested;
 
@@ -1346,6 +1347,7 @@ namespace AlcoBarrier
             menu.Items.Add("Открыть папку с логами", null, (s, e) => OpenLogsFolder());
             menu.Items.Add("Журнал замеров", null, (s, e) => OpenLogUserForm());
             menu.Items.Add("Читать память алкотестера", null, (s, e) => OpenAlcoMemoryForm());
+            menu.Items.Add("Сервис алкотестера...", null, (s, e) => OpenAlcoServiceForm());
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Выход", null, (s, e) => ExitApplication());
 
@@ -1426,6 +1428,31 @@ namespace AlcoBarrier
                     _alcoMemoryForm.WindowState = FormWindowState.Normal;
 
                 _alcoMemoryForm.Activate();
+            }
+        }
+
+        private void OpenAlcoServiceForm()
+        {
+            if (_alcoServiceForm == null || _alcoServiceForm.IsDisposed)
+            {
+                List<AlcoDeviceSetting> devices = _settingsDb.GetAlcoDevices();
+                if (devices.Count == 0)
+                {
+                    MessageBox.Show(this, "Алкотестеры не настроены.", "AlcoBarrier",
+                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
+
+                _alcoServiceForm = new AlcoServiceForm(devices);
+                _alcoServiceForm.FormClosed += (s, e) => _alcoServiceForm = null;
+                _alcoServiceForm.Show();
+            }
+            else
+            {
+                if (_alcoServiceForm.WindowState == FormWindowState.Minimized)
+                    _alcoServiceForm.WindowState = FormWindowState.Normal;
+
+                _alcoServiceForm.Activate();
             }
         }
 
@@ -1543,6 +1570,12 @@ namespace AlcoBarrier
             {
                 _alcoMemoryForm.Close();
                 _alcoMemoryForm = null;
+            }
+
+            if (_alcoServiceForm != null)
+            {
+                _alcoServiceForm.Close();
+                _alcoServiceForm = null;
             }
 
             _syncTimer.Stop();
