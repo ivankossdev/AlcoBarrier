@@ -39,6 +39,7 @@ namespace AlcoBarrier
         private readonly IInnerageClient _innerageClient;
         private readonly EventQueue _eventQueue;
         private readonly CardOperationLock _cardLocks;
+        private readonly DeviceClockRegistry _clockOffsets;
         private bool _cardNotReportedLogged;
 
         private static readonly string[] MeasurementTimeFormats =
@@ -52,7 +53,7 @@ namespace AlcoBarrier
 
         internal MeasurementProcessor(MyJson myJson, LogUsersStore logUsersStore,
             EmloeyesDB employeesDb, IInnerageClient innerageClient, EventQueue eventQueue,
-            CardOperationLock cardLocks = null)
+            CardOperationLock cardLocks = null, DeviceClockRegistry clockOffsets = null)
         {
             _myJson = myJson ?? throw new ArgumentNullException(nameof(myJson));
             _logUsersStore = logUsersStore ?? throw new ArgumentNullException(nameof(logUsersStore));
@@ -60,6 +61,7 @@ namespace AlcoBarrier
             _innerageClient = innerageClient ?? throw new ArgumentNullException(nameof(innerageClient));
             _eventQueue = eventQueue ?? throw new ArgumentNullException(nameof(eventQueue));
             _cardLocks = cardLocks ?? new CardOperationLock();
+            _clockOffsets = clockOffsets ?? new DeviceClockRegistry();
         }
 
         /// <summary>
@@ -190,7 +192,7 @@ namespace AlcoBarrier
             }
         }
 
-        private static long GetMeasurementTicks(string date, string time, string cardCode,
+        private long GetMeasurementTicks(string date, string time, string cardCode,
             string deviceIp)
         {
             string text = (date ?? string.Empty) + " " + (time ?? string.Empty);
@@ -201,7 +203,17 @@ namespace AlcoBarrier
                 DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None,
                     out parsed))
             {
-                return parsed.Ticks;
+                // Время устройства и время ПК могут расходиться. Если смещение часов
+                // известно, приводим отметку замера к шкале ПК. До первого успешного
+                // чтения времени устройства используем время получения записи.
+                if (_clockOffsets.TryGetOffset(deviceIp, out TimeSpan offset))
+                {
+                    long normalizedTicks = parsed.Ticks - offset.Ticks;
+                    long nowTicks = DateTime.Now.Ticks;
+                    return Math.Min(normalizedTicks, nowTicks);
+                }
+
+                return DateTime.Now.Ticks;
             }
 
             Logger.Warning($"Замер карты {cardCode} ({deviceIp}): не удалось разобрать дату/время " +

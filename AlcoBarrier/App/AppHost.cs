@@ -51,6 +51,7 @@ namespace AlcoBarrier
         private readonly AlcoDevicePool _alcoDevicePool;
         private readonly ClockSyncService _clockSyncService;
         private readonly CardOperationLock _cardLocks = new CardOperationLock();
+        private readonly DeviceClockRegistry _clockOffsets = new DeviceClockRegistry();
         private int _logRetentionDays;
         private bool _started;
         private bool _shutdown;
@@ -95,7 +96,7 @@ namespace AlcoBarrier
 
             _eventQueue = new EventQueue(_eventsDb);
             _measurementProcessor = new MeasurementProcessor(_myJson, _logUsersStore, _employeesDb,
-                _innerageClient, _eventQueue, _cardLocks);
+                _innerageClient, _eventQueue, _cardLocks, _clockOffsets);
             _measurementProcessor.MeasurementReceived += (sender, args) =>
                 MeasurementReceived?.Invoke(this, args);
 
@@ -108,7 +109,7 @@ namespace AlcoBarrier
 
             _alcoDevicePool = new AlcoDevicePool(_settingsDb, _measurementProcessor, _deviceHealthMonitor);
             _clockSyncService = new ClockSyncService(_settingsDb,
-                () => _alcoDevicePool.GetDeviceSnapshot());
+                () => _alcoDevicePool.GetDeviceSnapshot(), _clockOffsets);
 
             // ИЗМЕНЕНО (P1): сколько последних замеров держать в таблице.
             GridRowsLimit = _settingsDb.GetGridRowsLimit();
@@ -182,8 +183,10 @@ namespace AlcoBarrier
             {
                 // ИЗМЕНЕНО (P0.5): после стартовой синхронизации включаем периодическую.
                 _employeeSyncService.StartPeriodic(_settingsDb.GetSyncMinutes(), token);
-                _alcoDevicePool.StartPolling(token);
+                // Сначала запускаем синхронизацию часов, чтобы как можно раньше получить
+                // смещения для корректного порядка операций по картам.
                 _clockSyncService.Start(token);
+                _alcoDevicePool.StartPolling(token);
                 _deviceHealthMonitor.Start(token);
             }
         }

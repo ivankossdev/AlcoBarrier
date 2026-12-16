@@ -15,13 +15,16 @@ namespace AlcoBarrier
 
         private readonly SettingsDB _settingsDb;
         private readonly Func<AlcoDeviceContext[]> _getDevices;
+        private readonly DeviceClockRegistry _clockOffsets;
         private readonly Timer _timer;
         private int _busy;
 
-        internal ClockSyncService(SettingsDB settingsDb, Func<AlcoDeviceContext[]> getDevices)
+        internal ClockSyncService(SettingsDB settingsDb, Func<AlcoDeviceContext[]> getDevices,
+            DeviceClockRegistry clockOffsets = null)
         {
             _settingsDb = settingsDb ?? throw new ArgumentNullException(nameof(settingsDb));
             _getDevices = getDevices ?? throw new ArgumentNullException(nameof(getDevices));
+            _clockOffsets = clockOffsets ?? new DeviceClockRegistry();
             _timer = new Timer(OnTimer, null, Timeout.Infinite, Timeout.Infinite);
         }
 
@@ -184,6 +187,8 @@ namespace AlcoBarrier
                 }
 
                 DateTime pcTime = DateTime.Now;
+                _clockOffsets.SetOffset(device.IpAddress, deviceTime - pcTime);
+
                 if (!AlcoClockSync.IsDriftSignificant(deviceTime, pcTime, out TimeSpan drift))
                 {
                     Logger.Info($"Часы устройства [{device.IpAddress}]: " +
@@ -204,6 +209,9 @@ namespace AlcoBarrier
                     return true;
                 }
 
+                // После установки часов устройство идёт по времени ПК. Смещение
+                // сбрасываем, чтобы новые замеры не корректировались старым дрейфом.
+                _clockOffsets.SetOffset(device.IpAddress, TimeSpan.Zero);
                 Logger.Info($"Часы устройства [{device.IpAddress}] синхронизированы");
                 return false;
             }

@@ -34,8 +34,9 @@ namespace AlcoBarrier.Tests
                     }
                 };
                 AlcoDeviceContext[] devices = { CreateDevice("10.0.0.1", reader) };
+                var clockOffsets = new DeviceClockRegistry();
 
-                using (var service = new ClockSyncService(settingsDb, () => devices))
+                using (var service = new ClockSyncService(settingsDb, () => devices, clockOffsets))
                 {
                     await service.SynchronizeAsync(CancellationToken.None);
                 }
@@ -44,6 +45,8 @@ namespace AlcoBarrier.Tests
                 Assert.Contains("getStat", reader.Commands[0]);
                 Assert.Contains("getTime", reader.Commands[1]);
                 Assert.Contains("setTime", reader.Commands[2]);
+                Assert.True(clockOffsets.TryGetOffset("10.0.0.1", out TimeSpan offset));
+                Assert.Equal(TimeSpan.Zero, offset);
             }
         }
 
@@ -61,7 +64,7 @@ namespace AlcoBarrier.Tests
                             return Task.FromResult("{\"AnalyzerStat\":{\"Code\":4}}");
 
                         if (request.Contains("getTime"))
-                            return Task.FromResult(DeviceTimeJson(DateTime.Now));
+                            return Task.FromResult(DeviceTimeJson(DateTime.Now.AddSeconds(30)));
 
                         if (request.Contains("setTime"))
                             return Task.FromResult("{\"Result\":\"Ok\"}");
@@ -70,14 +73,17 @@ namespace AlcoBarrier.Tests
                     }
                 };
                 AlcoDeviceContext[] devices = { CreateDevice("10.0.0.1", reader) };
+                var clockOffsets = new DeviceClockRegistry();
 
-                using (var service = new ClockSyncService(settingsDb, () => devices))
+                using (var service = new ClockSyncService(settingsDb, () => devices, clockOffsets))
                 {
                     await service.SynchronizeAsync(CancellationToken.None);
                 }
 
                 Assert.Equal(2, reader.Commands.Count);
                 Assert.DoesNotContain(reader.Commands, command => command.Contains("setTime"));
+                Assert.True(clockOffsets.TryGetOffset("10.0.0.1", out TimeSpan offset));
+                Assert.InRange(offset.TotalSeconds, 25, 35);
             }
         }
 
