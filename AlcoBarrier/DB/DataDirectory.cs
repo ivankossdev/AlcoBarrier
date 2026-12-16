@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Configuration;
 using System.IO;
 
@@ -6,15 +7,16 @@ namespace AlcoBarrier
 {
     /// <summary>
     /// Каталоги данных и настроек.
-    /// ДОБАВЛЕНО (P1): раньше файлы БД и логов создавались в текущем рабочем каталоге
-    /// процесса, поэтому запуск из другого каталога (ярлык, планировщик) создавал второй
-    /// комплект баз. Теперь:
-    ///   * каталог данных по умолчанию — %ProgramData%\AlcoBarrier;
-    ///   * его можно переопределить ключом App.config "DataRoot" (для портативной установки/тестов);
-    ///   * путь к данным хранится в settings.db (поле DataPath) и меняется в диалоге настроек;
+    /// Раньше файлы БД и логов создавались в текущем рабочем каталоге процесса,
+    /// поэтому запуск из другого каталога (ярлык, планировщик) создавал второй
+    /// комплект баз. Теперь путь фиксирован:
+    ///   * корневой и он же рабочий каталог — %ProgramData%\AlcoBarrier;
+    ///   * технический ключ App.config "DataRoot" остаётся только для тестов
+    ///     и портативного запуска; в диалоге настроек путь не меняется;
+    ///   * устаревшее значение DataPath из settings.db один раз мигрируется
+    ///     в фиксированный каталог, затем очищается;
     ///   * при первом запуске базы, лежащие рядом с exe, копируются в новый каталог.
-    /// settings.db всегда находится в корневом каталоге (RootPath), потому что из него
-    /// читается DataPath.
+    /// settings.db, employees.db, events.db, loguser и logs\backups лежат в RootPath.
     /// </summary>
     internal static class DataDirectory
     {
@@ -30,8 +32,14 @@ namespace AlcoBarrier
             get { return RootPath; }
         }
 
-        /// <summary>Каталог данных (employees/events/loguser и logs).</summary>
-        public static string DataPath { get; private set; }
+        /// <summary>
+        /// Каталог данных (employees/events/loguser, logs и backups). Сейчас
+        /// совпадает с корневым каталогом: путь фиксирован и из настроек не меняется.
+        /// </summary>
+        public static string DataPath
+        {
+            get { return RootPath; }
+        }
 
         public static string LogsPath
         {
@@ -53,29 +61,8 @@ namespace AlcoBarrier
                 : Path.GetFullPath(configured.Trim());
 
             Directory.CreateDirectory(RootPath);
-            DataPath = RootPath;
 
             MigrateLegacyDatabases();
-        }
-
-        /// <summary>Применяет путь к данным из настроек (пусто — корневой каталог).</summary>
-        public static void SetDataPath(string path)
-        {
-            string candidate = string.IsNullOrWhiteSpace(path) ? RootPath : Path.GetFullPath(path.Trim());
-
-            try
-            {
-                Directory.CreateDirectory(candidate);
-                DataPath = candidate;
-            }
-            catch (Exception ex)
-            {
-                // Каталог из настроек недоступен — не роняем приложение, откатываемся
-                // на каталог по умолчанию и фиксируем причину в логе.
-                Logger.Error($"DataDirectory: каталог данных '{candidate}' недоступен, " +
-                             $"используется '{RootPath}'", ex);
-                DataPath = RootPath;
-            }
         }
 
         /// <summary>
@@ -117,6 +104,173 @@ namespace AlcoBarrier
                 }
 
                 return;
+            }
+        }
+
+        /// <summary>
+        /// Старые версии позволяли менять каталог данных в настройках. Теперь путь
+        /// фиксирован: один раз переносим данные из старого каталога в корневой.
+        /// Существующие файлы никогда не перезаписываются.
+        /// </summary>
+        internal static bool MigrateLegacyDataPath(string legacyPath, out string message)
+        {
+            return MigrateLegacyDataPath(legacyPath, RootPath, out message);
+        }
+
+        internal static bool MigrateLegacyDataPath(string legacyPath, string targetRoot,
+            out string message)
+        {
+            message = null;
+
+            if (string.IsNullOrWhiteSpace(legacyPath) || string.IsNullOrWhiteSpace(targetRoot))
+                return true;
+
+            string source;
+            string target;
+            try
+            {
+                source = Path.GetFullPath(legacyPath.Trim());
+                target = Path.GetFullPath(targetRoot.Trim());
+            }
+            catch (Exception ex)
+            {
+                message = $"DataDirectory: некорректный старый каталог данных '{legacyPath}': {ex.Message}";
+                return false;
+            }
+
+            if (PathsEqual(source, target))
+                return true;
+
+            if (!Directory.Exists(source))
+            {
+                message = $"DataDirectory: старый каталог данных '{source}' не найден; " +
+                          $"используется фиксированный '{target}'";
+                return false;
+            }
+
+            if (HasDataDatabases(target))
+            {
+                message = $"DataDirectory: старый каталог данных '{source}' не перенесён — " +
+                          $"в '{target}' уже есть данные; старые файлы оставлены в '{source}'";
+                return false;
+            }
+
+            var databaseFiles = new List<string>();
+            foreach (string pattern in new[] { "*.db", "*.db-wal", "*.db-shm" })
+            {
+                foreach (string file in Directory.GetFiles(source, pattern))
+                {
+                    if (!IsSettingsDatabase(file))
+                        databaseFiles.Add(file);
+                }
+            }
+
+            foreach (string file in databaseFiles)
+            {
+                string destination = Path.Combine(target, Path.GetFileName(file));
+                if (File.Exists(destination))
+                {
+                    message = $"DataDirectory: старый каталог данных '{source}' не перенесён — " +
+                              $"файл '{Path.GetFileName(file)}' уже есть в '{target}'";
+                    return false;
+                }
+            }
+
+            try
+            {
+                Directory.CreateDirectory(target);
+                foreach (string file in databaseFiles)
+                {
+                    File.Copy(file, Path.Combine(target, Path.GetFileName(file)), false);
+                }
+            }
+            catch (Exception ex)
+            {
+                message = $"DataDirectory: не удалось перенести базы из '{source}' в '{target}': " +
+                          ex.Message;
+                return false;
+            }
+
+            int logsCopied = 0;
+            int logsSkipped = 0;
+            int backupsCopied = 0;
+            int backupsSkipped = 0;
+
+            try
+            {
+                CopyMissingFiles(Path.Combine(source, "logs"), Path.Combine(target, "logs"),
+                    ref logsCopied, ref logsSkipped);
+                CopyMissingFiles(Path.Combine(source, "backups"), Path.Combine(target, "backups"),
+                    ref backupsCopied, ref backupsSkipped);
+            }
+            catch (Exception ex)
+            {
+                message = $"DataDirectory: базы перенесены из '{source}' в '{target}', " +
+                          $"но логи/аудит перенесены не полностью: {ex.Message}";
+                return false;
+            }
+
+            if (databaseFiles.Count == 0 && logsCopied == 0 && backupsCopied == 0 &&
+                logsSkipped == 0 && backupsSkipped == 0)
+            {
+                message = $"DataDirectory: старый каталог данных '{source}' пуст; " +
+                          $"используется фиксированный '{target}'";
+                return true;
+            }
+
+            string skipped = logsSkipped + backupsSkipped > 0
+                ? $", пропущено существующих: {logsSkipped + backupsSkipped}"
+                : string.Empty;
+            message = $"DataDirectory: данные из старого каталога '{source}' перенесены в '{target}' " +
+                      $"(файлов БД: {databaseFiles.Count}, логов: {logsCopied}, " +
+                      $"аудита: {backupsCopied}{skipped})";
+            return true;
+        }
+
+        private static bool HasDataDatabases(string root)
+        {
+            if (!Directory.Exists(root))
+                return false;
+
+            foreach (string file in Directory.GetFiles(root, "*.db"))
+            {
+                if (!IsSettingsDatabase(file))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool IsSettingsDatabase(string file)
+        {
+            string name = Path.GetFileName(file);
+            return string.Equals(name, SettingsFileName, StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(name, SettingsFileName + "-wal", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(name, SettingsFileName + "-shm", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void CopyMissingFiles(string sourceDirectory, string targetDirectory,
+            ref int copied, ref int skipped)
+        {
+            if (!Directory.Exists(sourceDirectory))
+                return;
+
+            foreach (string sourceFile in Directory.GetFiles(sourceDirectory, "*",
+                         SearchOption.AllDirectories))
+            {
+                string relative = sourceFile.Substring(sourceDirectory.Length)
+                    .TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                string targetFile = Path.Combine(targetDirectory, relative);
+
+                if (File.Exists(targetFile))
+                {
+                    skipped++;
+                    continue;
+                }
+
+                Directory.CreateDirectory(Path.GetDirectoryName(targetFile));
+                File.Copy(sourceFile, targetFile, false);
+                copied++;
             }
         }
 
