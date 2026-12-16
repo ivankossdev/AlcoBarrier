@@ -23,19 +23,6 @@ namespace AlcoBarrier
     public partial class MainForm : Form
     {
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
-        private int _timerBusy;
-
-        // ИЗМЕНЕНО (пункт 5): все обращения к events.db идут через этот семафор и
-        // выполняются в пуле потоков — чтобы не блокировать UI и не пересекаться
-        // между таймером и циклом опроса.
-        private readonly SemaphoreSlim _eventsLock = new SemaphoreSlim(1, 1);
-
-        // ИЗМЕНЕНО (пункт 2): состояние повторов блокировки по каждому событию events.id.
-        private readonly Dictionary<string, BlockRetryState> _blockRetries = new Dictionary<string, BlockRetryState>();
-
-        // ИЗМЕНЕНО (пункт 4): о том, что устройство не передаёт код карты, предупреждаем
-        // один раз за запуск, чтобы не заливать лог каждым замером.
-        private bool _cardNotReportedLogged;
 
         // ИЗМЕНЕНО (P0.5): периодическая синхронизация сотрудников.
         // Интервал берётся из settings.db (SyncMinutes), см. SettingsDB.GetSyncMinutes.
@@ -57,6 +44,9 @@ namespace AlcoBarrier
         private SettingsDB _settingsDb;
         private EmployeeSyncService _employeeSyncService;
         private LogRetentionService _logRetentionService;
+        private EventQueue _eventQueue;
+        private MeasurementProcessor _measurementProcessor;
+        private BlockRetryScheduler _blockRetryScheduler;
         private NotifyIcon _notifyIcon;
         private bool _trayHintShown;
         private LogUserForm _logUserForm;
@@ -255,6 +245,13 @@ namespace AlcoBarrier
             // ДОБАВЛЕНО (P2.4): MyJson ищет карты в employees.db каталога данных,
             // а не в текущем рабочем каталоге процесса.
             myJson = new MyJson(DataDirectory.DataPath);
+
+            _eventQueue = new EventQueue(events);
+            _measurementProcessor = new MeasurementProcessor(myJson, logUsersStore, emploeyesDB,
+                requestInner, _eventQueue);
+            _measurementProcessor.MeasurementReceived += MeasurementProcessor_MeasurementReceived;
+            _blockRetryScheduler = new BlockRetryScheduler(emploeyesDB, requestInner, _eventQueue);
+            _blockRetryScheduler.Start(_cts.Token);
 
             // ИЗМЕНЕНО: блокировка теперь мгновенная, BlockHour/BlockMinute не используются.
 
@@ -502,7 +499,7 @@ namespace AlcoBarrier
                     (request, ct) => context.Reader.GetRequestCmd(request, ct),
                     () => _settingsDb.GetAlcoDeviceCheckpoint(context.IpAddress),
                     value => _settingsDb.SetAlcoDeviceCheckpoint(context.IpAddress, value),
-                    (result, ct) => ProcessRecordAsync(result, context, ct),
+                    (result, ct) => _measurementProcessor.ProcessAsync(result, context.IpAddress, ct),
                     (ms, ct) => Task.Delay(ms, ct),
                     info: message => Logger.Info($"[{context.IpAddress}] {message}"),
                     warning: message => Logger.Warning($"[{context.IpAddress}] {message}"),
@@ -827,139 +824,10 @@ namespace AlcoBarrier
                 error ? ToolTipIcon.Warning : ToolTipIcon.Info);
         }
 
-        /// <summary>Обработка одной записи getLog (замер или служебное событие).</summary>
-        private async Task ProcessRecordAsync(string result, AlcoDeviceContext device,
-            CancellationToken token)
+        private void MeasurementProcessor_MeasurementReceived(object sender,
+            MeasurementReceivedEventArgs e)
         {
-            string[] rows = await Task.Run(
-                () => myJson.GetArrayResult(result, out _),
-                token);
-
-            if (rows[0] != null && rows[1] != null && rows[2] != null)
-            {
-                AddRowToGrid(rows, device.IpAddress);
-
-                string memAddr = MyJson.GetMemAddr(result);
-                bool inserted = await Task.Run(
-                    () => logUsersStore.WriteRow(rows, memAddr, device.IpAddress), token);
-
-                if (!inserted && !string.IsNullOrEmpty(memAddr))
-                {
-                    Logger.Info($"loguser: запись MemAddr={memAddr} ({device.IpAddress}) уже есть, " +
-                                "дубль не записан");
-                }
-
-                // ИЗМЕНЕНО (пункт 4): «карта не передана» и «карта неизвестна» —
-                // разные ситуации.
-                if (rows[4] == null)
-                {
-                    LogCardNotReported();
-                }
-                else if (IsPositiveMeasurement(rows[2]))
-                {
-                    string[] data = await Task.Run(() => emploeyesDB.GetUserParam(rows[4]), token);
-                    if (data != null)
-                    {
-                        // ИЗМЕНЕНО: любой результат больше 0.00 блокирует карту сразу,
-                        // без ожидания blockdate.
-                        bool blocked = await requestInner.BlockedUser(true,
-                            data[0], data[2], data[3], token);
-
-                        if (blocked)
-                        {
-                            int removed = await CancelEventsForCardAsync(data, token);
-                            if (removed > 0)
-                            {
-                                Logger.Info($"Мгновенная блокировка: у карты {data[2]} " +
-                                            $"удалено ожидающих событий: {removed}");
-                            }
-                        }
-                        else
-                        {
-                            // Не удалось заблокировать сразу — оставляем задачу таймеру
-                            // для повтора с backoff.
-                            await RunEventsAsync(
-                                () => events.WriteEvent(data, DateTime.Now),
-                                token);
-                            Logger.Warning($"Мгновенная блокировка карты {data[2]} не удалась, " +
-                                           "задача оставлена для повтора");
-                        }
-                    }
-                    else
-                    {
-                        Logger.Warning($"Unknown card: {rows[4]} ({device.IpAddress}, positive, no block)");
-                    }
-                }
-                else if (IsZeroMeasurement(rows[2]))
-                {
-                    string[] data = await Task.Run(() => emploeyesDB.GetUserParam(rows[4]), token);
-                    if (data != null)
-                    {
-                        // Замер 0.00: снимаем блокировку с карты текущего замера
-                        // и удаляем её ожидающие события, чтобы таймер не заблокировал снова.
-                        int removed = await CancelEventsForCardAsync(data, token);
-                        if (removed > 0)
-                        {
-                            Logger.Info($"Замер 0.00: у карты {data[2]} удалено событий: {removed} " +
-                                        $"({device.IpAddress})");
-                        }
-
-                        await requestInner.BlockedUser(false,
-                            data[0], data[2], data[3], token);
-                    }
-                    else
-                    {
-                        Logger.Warning($"Unknown card: {rows[4]} ({device.IpAddress}, zero, no unblock)");
-                    }
-                }
-            }
-            else
-            {
-                // ДОБАВЛЕНО (P2.4): служебные события 9/10 — только строка в логе.
-                LogDeviceEvent(result);
-            }
-        }
-
-        private static bool IsZeroMeasurement(string formattedValue)
-        {
-            return TryGetPromille(formattedValue, out decimal value) && value == 0m;
-        }
-
-        private static bool IsPositiveMeasurement(string formattedValue)
-        {
-            return TryGetPromille(formattedValue, out decimal value) && value > 0m;
-        }
-
-        private static bool TryGetPromille(string formattedValue, out decimal value)
-        {
-            value = 0m;
-            if (string.IsNullOrWhiteSpace(formattedValue))
-                return false;
-
-            int space = formattedValue.IndexOf(' ');
-            string number = space > 0 ? formattedValue.Substring(0, space) : formattedValue;
-            number = number.Replace(',', '.');
-
-            return decimal.TryParse(number, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
-        }
-
-        private async Task<int> CancelEventsForCardAsync(string[] data, CancellationToken token)
-        {
-            return await RunEventsAsync(() =>
-            {
-                int removed = 0;
-                foreach (string[] row in events.ReadEventList())
-                {
-                    if (string.Equals(row[1], data[1], StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(row[2], data[2], StringComparison.OrdinalIgnoreCase))
-                    {
-                        events.DeleteString(row[0]);
-                        removed++;
-                    }
-                }
-
-                return removed;
-            }, token);
+            AddRowToGrid(new[] { e.Date, e.Time, e.Promille, e.Employee, e.CardCode }, e.DeviceIp);
         }
 
         private void AddRowToGrid(string[] rows, string deviceIp)
@@ -997,211 +865,6 @@ namespace AlcoBarrier
             int limit = _gridRowsLimit > 0 ? _gridRowsLimit : SettingsDB.DefaultGridRowsLimit;
             while (dataGridView1.Rows.Count > limit)
                 dataGridView1.Rows.RemoveAt(0);
-        }
-
-        // ИЗМЕНЕНО (пункт 4): устройство по умолчанию не записывает Wiegand-коды
-        // в память событий, поэтому замер может прийти без номера карты. Это не ошибка
-        // сопоставления («Unknown card»), а отсутствие данных от блока сопряжения.
-        private void LogCardNotReported()
-        {
-            if (_cardNotReportedLogged) return;
-
-            _cardNotReportedLogged = true;
-            Logger.Warning("Алкотестер не передаёт код карты (WiegandLSB отсутствует или равен 0): " +
-                           "замеры сохраняются, но привязать их к сотрудникам и выполнить блокировку нельзя. " +
-                           "Проверьте, что блок сопряжения записывает Wiegand-коды в память событий " +
-                           "(по умолчанию запись запрещена) и что считыватель подключён к Wiegand-входу.");
-        }
-
-        /// <summary>
-        /// ДОБАВЛЕНО (P2.4): служебные события устройства 9 («Информация о карте доступа»)
-        /// и 10 («Выход из измерения из-за прерванного выдоха») пишутся только в лог.
-        /// В БД и в блокировку они не попадают.
-        /// </summary>
-        private void LogDeviceEvent(string json)
-        {
-            DeviceEvent deviceEvent = myJson.GetDeviceEvent(json);
-            if (deviceEvent == null)
-                return;
-
-            if (deviceEvent.Code != "9" && deviceEvent.Code != "10")
-                return;
-
-            string description = deviceEvent.Description;
-            if (string.IsNullOrWhiteSpace(description))
-            {
-                description = deviceEvent.Code == "9"
-                    ? "информация о карте доступа"
-                    : "выход из измерения из-за прерванного выдоха";
-            }
-
-            string card;
-            if (string.IsNullOrEmpty(deviceEvent.CardNumber))
-                card = "карта не передана";
-            else if (string.IsNullOrEmpty(deviceEvent.EmployeeName))
-                card = "карта " + deviceEvent.CardNumber;
-            else
-                card = $"карта {deviceEvent.CardNumber} ({deviceEvent.EmployeeName})";
-
-            Logger.Info($"Устройство: событие {deviceEvent.Code} ({description}) " +
-                        $"{deviceEvent.Date} {deviceEvent.Time}, {card}");
-        }
-
-        // ИЗМЕНЕНО (пункт 5): SQLite синхронный, поэтому операции с events
-        // (ReadEventList, WriteEvent, DeleteString) выполняются в пуле потоков и
-        // строго по одной. Раньше они вызывались прямо в UI-потоке и могли
-        // подвешивать интерфейс, а таймер и цикл опроса работали с таблицей
-        // одновременно.
-        private async Task RunEventsAsync(Action action, CancellationToken token)
-        {
-            await _eventsLock.WaitAsync(token);
-            try
-            {
-                await Task.Run(action, token);
-            }
-            finally
-            {
-                _eventsLock.Release();
-            }
-        }
-
-        private async Task<T> RunEventsAsync<T>(Func<T> func, CancellationToken token)
-        {
-            await _eventsLock.WaitAsync(token);
-            try
-            {
-                return await Task.Run(func, token);
-            }
-            finally
-            {
-                _eventsLock.Release();
-            }
-        }
-
-        private async void timer1_Tick(object sender, EventArgs e)
-        {
-            if (Interlocked.CompareExchange(ref _timerBusy, 1, 0) != 0)
-                return;
-
-            try
-            {
-                DateTime now = DateTime.Now;
-                HashSet<string> aliveIds = new HashSet<string>(StringComparer.Ordinal);
-
-                // ИЗМЕНЕНО (пункт 5): чтение списка событий — в пуле потоков.
-                List<string[]> scheduledEvents = await RunEventsAsync(() => events.ReadEventList(), _cts.Token);
-
-                foreach (string[] s in scheduledEvents)
-                {
-                    if (_cts.IsCancellationRequested) return;
-
-                    aliveIds.Add(s[0]);
-
-                    // ИЗМЕНЕНО (P1): битая blockdate больше не обрывает весь проход таймера.
-                    // Такая запись нерабочая: фиксируем в логе и удаляем, остальные события
-                    // продолжают обрабатываться.
-                    if (!DateTime.TryParse(s[6], CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime blockTime))
-                    {
-                        Logger.Error($"events: некорректная blockdate '{s[6]}' у события id={s[0]}, запись удалена");
-                        await RunEventsAsync(() => events.DeleteString(s[0]), _cts.Token);
-                        _blockRetries.Remove(s[0]);
-                        continue;
-                    }
-
-                    if (blockTime >= now) continue;
-
-                    // ИЗМЕНЕНО (пункт 2): запись из events удаляется только после того,
-                    // как Innerage подтвердил блокировку. Раньше DeleteString вызывался
-                    // безусловно, и при недоступном Innerage задача терялась навсегда.
-                    if (!IsBlockAttemptDue(s[0], now)) continue;
-
-                    // ДОБАВЛЕНО: events хранит снимок карты на момент замера. Если сотрудника
-                    // или карту уже удалили/изменили в Innerage, старая команда возвращает 500
-                    // (например, Address=U7 больше не существует). Перед блокировкой
-                    // перечитываем актуальные данные по коду карты.
-                    string[] fresh = await Task.Run(() => emploeyesDB.GetUserParam(s[1]), _cts.Token);
-                    if (fresh == null)
-                    {
-                        Logger.Warning($"events: карта {s[1]} отсутствует в employees, " +
-                                       $"блокировка события id={s[0]} невозможна — запись удалена");
-                        await RunEventsAsync(() => events.DeleteString(s[0]), _cts.Token);
-                        _blockRetries.Remove(s[0]);
-                        continue;
-                    }
-
-                    if (await requestInner.BlockedUser(true,
-                            fresh[0], fresh[2], fresh[3], _cts.Token))
-                    {
-                        // ИЗМЕНЕНО (пункт 5): удаление — тоже вне UI-потока и под семафором.
-                        await RunEventsAsync(() => events.DeleteString(s[0]), _cts.Token);
-                        _blockRetries.Remove(s[0]);
-                    }
-                    else
-                    {
-                        // Событие остаётся в events и будет повторено с нарастающей паузой.
-                        ScheduleBlockRetry(s[0]);
-                    }
-                }
-
-                PruneBlockRetries(aliveIds);
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-            catch (Exception ex)
-            {
-                Logger.Error("timer1_Tick error", ex);
-            }
-            finally
-            {
-                Interlocked.Exchange(ref _timerBusy, 0);
-            }
-        }
-
-        // Пункт 2: состояние повторов для конкретного события. Хранится в памяти,
-        // поэтому после перезапуска приложения события из events пробуются сразу.
-        private sealed class BlockRetryState
-        {
-            public int Failures { get; set; }
-            public DateTime NextAttempt { get; set; }
-        }
-
-        private bool IsBlockAttemptDue(string id, DateTime now)
-        {
-            return !_blockRetries.TryGetValue(id, out BlockRetryState state) || state.NextAttempt <= now;
-        }
-
-        private void ScheduleBlockRetry(string id)
-        {
-            if (!_blockRetries.TryGetValue(id, out BlockRetryState state))
-            {
-                state = new BlockRetryState();
-                _blockRetries[id] = state;
-            }
-
-            state.Failures++;
-
-            // Пауза 5, 10, 20, 40, 80, 160, 300, 300... секунд: не долбим недоступный
-            // Innerage каждые 5 секунд и не заливаем лог одинаковыми предупреждениями.
-            int delaySeconds = Math.Min(5 * (int)Math.Pow(2, Math.Min(state.Failures - 1, 6)), 300);
-            state.NextAttempt = DateTime.Now.AddSeconds(delaySeconds);
-
-            if (state.Failures == 1)
-            {
-                Logger.Warning($"Innerage: блокировка события id={id} не выполнена, событие оставлено в events, " +
-                               $"повтор через {delaySeconds} с");
-            }
-        }
-
-        private void PruneBlockRetries(HashSet<string> aliveIds)
-        {
-            if (_blockRetries.Count == 0) return;
-
-            foreach (string id in _blockRetries.Keys.Where(k => !aliveIds.Contains(k)).ToList())
-                _blockRetries.Remove(id);
         }
 
         // ---------- P1: трей, настройки, выход ----------
@@ -1446,6 +1109,7 @@ namespace AlcoBarrier
 
             _employeeSyncService?.Dispose();
             _logRetentionService?.Dispose();
+            _blockRetryScheduler?.Dispose();
             _clockSyncTimer.Stop();
             _clockSyncTimer.Dispose();
             _watchdogTimer.Stop();

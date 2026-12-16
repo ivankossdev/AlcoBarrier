@@ -40,9 +40,9 @@ internal static class XmlParserHarness
         _buildCardUpdate = parser.GetMethod("TryBuildCardStateUpdate", flags);
         _cardSnapshot = parser.GetMethod("TryGetCardSnapshot", flags);
 
-        Type mainForm = assembly.GetType("AlcoBarrier.MainForm", true);
-        _isZeroMeasurement = mainForm.GetMethod("IsZeroMeasurement", flags);
-        _isPositiveMeasurement = mainForm.GetMethod("IsPositiveMeasurement", flags);
+        Type measurementProcessor = assembly.GetType("AlcoBarrier.MeasurementProcessor", true);
+        _isZeroMeasurement = measurementProcessor.GetMethod("IsZeroMeasurement", flags);
+        _isPositiveMeasurement = measurementProcessor.GetMethod("IsPositiveMeasurement", flags);
 
         if (_parseCards == null || _elementText == null || _getNextPageUrl == null ||
             _buildCardUpdate == null || _cardSnapshot == null || _isZeroMeasurement == null ||
