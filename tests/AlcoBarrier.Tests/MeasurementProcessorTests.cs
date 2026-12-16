@@ -127,6 +127,45 @@ namespace AlcoBarrier.Tests
         }
 
         [Fact]
+        public async Task ConcurrentMeasurements_ForSameCard_AreSerialized()
+        {
+            using (var temp = new TempDirectory())
+            {
+                MeasurementEnvironment env = CreateEnvironment(temp);
+                var calls = new System.Collections.Concurrent.ConcurrentBag<bool>();
+                var unblockEntered = new TaskCompletionSource<bool>();
+                var releaseUnblock = new TaskCompletionSource<bool>();
+                env.Client.BlockedUserHandler = async (block, address, hex, template, token) =>
+                {
+                    calls.Add(block);
+                    if (!block)
+                    {
+                        unblockEntered.TrySetResult(true);
+                        await releaseUnblock.Task;
+                    }
+
+                    return true;
+                };
+
+                Task zeroTask = env.Processor.ProcessAsync(ZeroMeasurementWithCard, "10.0.0.1",
+                    CancellationToken.None);
+                await unblockEntered.Task;
+
+                Task positiveTask = env.Processor.ProcessAsync(PositiveMeasurementWithCard,
+                    "10.0.0.1", CancellationToken.None);
+                await Task.Delay(200);
+
+                Assert.Single(calls);
+
+                releaseUnblock.SetResult(true);
+                await Task.WhenAll(zeroTask, positiveTask);
+
+                Assert.Single(calls);
+                Assert.All(calls, block => Assert.False(block));
+            }
+        }
+
+        [Fact]
         public async Task OlderMeasurement_AfterNewerZero_DoesNotBlockCard()
         {
             using (var temp = new TempDirectory())
