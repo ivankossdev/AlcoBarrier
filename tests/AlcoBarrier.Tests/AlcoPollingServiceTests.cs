@@ -109,6 +109,49 @@ namespace AlcoBarrier.Tests
         }
 
         [Fact]
+        public async Task PollOnce_ProcessingFailureReportsUnhealthyAndRecovers()
+        {
+            string checkpoint = "10";
+            bool fail = true;
+            bool? connected = null;
+            int failures = -1;
+
+            var service = new AlcoPollingService(
+                send: (request, token) =>
+                {
+                    if (request.Contains("getLogInf"))
+                        return Task.FromResult("{\"LastRecord\":{\"MemAddr\":\"11\"}}");
+
+                    return Task.FromResult("{\"Records\":[{\"MemAddr\":\"11\"}]}");
+                },
+                getCheckpoint: () => checkpoint,
+                saveCheckpoint: value => checkpoint = value,
+                processRecord: (record, token) =>
+                {
+                    if (fail)
+                        throw new InvalidOperationException("processing failed");
+                    return Task.CompletedTask;
+                },
+                delay: (ms, token) => Task.CompletedTask,
+                health: (ok, count) =>
+                {
+                    connected = ok;
+                    failures = count;
+                });
+
+            await service.PollOnceAsync(CancellationToken.None);
+            Assert.False(connected);
+            Assert.Equal(1, failures);
+            Assert.Equal("10", checkpoint);
+
+            fail = false;
+            await service.PollOnceAsync(CancellationToken.None);
+            Assert.True(connected);
+            Assert.Equal(0, failures);
+            Assert.Equal("11", checkpoint);
+        }
+
+        [Fact]
         public async Task PollOnce_RetriesGetLogThreeTimesBeforeReportingFailure()
         {
             int getLogAttempts = 0;
