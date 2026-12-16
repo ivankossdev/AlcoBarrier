@@ -24,22 +24,6 @@ namespace AlcoBarrier
     {
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
 
-        // ИЗМЕНЕНО (P0.5): периодическая синхронизация сотрудников.
-        // Интервал берётся из settings.db (SyncMinutes), см. SettingsDB.GetSyncMinutes.
-        private readonly System.Windows.Forms.Timer _clockSyncTimer = new System.Windows.Forms.Timer();
-        private readonly System.Windows.Forms.Timer _watchdogTimer = new System.Windows.Forms.Timer();
-        private int _clockSyncBusy;
-        private int _watchdogBusy;
-        private readonly Dictionary<string, bool> _alcoOnline =
-            new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, int> _alcoFailures =
-            new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        private bool? _innerageOnline;
-        private int _innerageFailures;
-        private string _innerageError;
-
-        private static readonly TimeSpan ClockSyncNormalInterval = TimeSpan.FromHours(24);
-        private static readonly TimeSpan ClockSyncRetryInterval = TimeSpan.FromMinutes(10);
         private int _gridRowsLimit = SettingsDB.DefaultGridRowsLimit;
         private SettingsDB _settingsDb;
         private EmployeeSyncService _employeeSyncService;
@@ -47,6 +31,9 @@ namespace AlcoBarrier
         private EventQueue _eventQueue;
         private MeasurementProcessor _measurementProcessor;
         private BlockRetryScheduler _blockRetryScheduler;
+        private DeviceHealthMonitor _deviceHealthMonitor;
+        private AlcoDevicePool _alcoDevicePool;
+        private ClockSyncService _clockSyncService;
         private NotifyIcon _notifyIcon;
         private bool _trayHintShown;
         private LogUserForm _logUserForm;
@@ -200,15 +187,7 @@ namespace AlcoBarrier
         LogUsersStore logUsersStore;
         MyJson myJson;
         RequestInner requestInner;
-        List<AlcoDeviceContext> _alcoDevices = new List<AlcoDeviceContext>();
 
-        private sealed class AlcoDeviceContext
-        {
-            public string IpAddress;
-            public string Name;
-            public RequestAlcoReader Reader;
-            public CancellationTokenSource Cts;
-        }
         // ИЗМЕНЕНО: блокировка мгновенная, BlockHour/BlockMinute больше не используются.
 
         private void InitClass()
@@ -228,20 +207,6 @@ namespace AlcoBarrier
             _employeeSyncService = new EmployeeSyncService(requestInner, emploeyesDB);
             _employeeSyncService.StatusChanged += EmployeeSyncService_StatusChanged;
 
-            _alcoDevices.Clear();
-            foreach (AlcoDeviceSetting device in devices)
-            {
-                _alcoDevices.Add(new AlcoDeviceContext
-                {
-                    IpAddress = device.IpAddress,
-                    Name = device.Name,
-                    Reader = new RequestAlcoReader(device.IpAddress)
-                });
-            }
-
-            SyncWatchdogDeviceList();
-            UpdateAlcoStatus();
-
             // ДОБАВЛЕНО (P2.4): MyJson ищет карты в employees.db каталога данных,
             // а не в текущем рабочем каталоге процесса.
             myJson = new MyJson(DataDirectory.DataPath);
@@ -252,6 +217,12 @@ namespace AlcoBarrier
             _measurementProcessor.MeasurementReceived += MeasurementProcessor_MeasurementReceived;
             _blockRetryScheduler = new BlockRetryScheduler(emploeyesDB, requestInner, _eventQueue);
             _blockRetryScheduler.Start(_cts.Token);
+
+            _deviceHealthMonitor = new DeviceHealthMonitor(requestInner);
+            _deviceHealthMonitor.HealthChanged += DeviceHealthMonitor_HealthChanged;
+            _alcoDevicePool = new AlcoDevicePool(setDb, _measurementProcessor, _deviceHealthMonitor);
+            _clockSyncService = new ClockSyncService(setDb,
+                () => _alcoDevicePool.GetDeviceSnapshot());
 
             // ИЗМЕНЕНО: блокировка теперь мгновенная, BlockHour/BlockMinute не используются.
 
@@ -297,9 +268,9 @@ namespace AlcoBarrier
             {
                 // ИЗМЕНЕНО (P0.5): после стартовой синхронизации включаем периодическую.
                 _employeeSyncService.StartPeriodic(_settingsDb.GetSyncMinutes(), token);
-                StartPolling(token);
-                StartClockSync(token);
-                StartWatchdog(token);
+                _alcoDevicePool.StartPolling(token);
+                _clockSyncService.Start(token);
+                _deviceHealthMonitor.Start(token);
             }
         }
 
@@ -309,412 +280,32 @@ namespace AlcoBarrier
             if (token.IsCancellationRequested) return;
             toolStripStatusLabel1.Text = result;
 
-            UpdateAlcoStatus();
-        }
-
-        /// <summary>
-        /// Синхронизирует часы алкотестера по API (getTime/setTime) при старте и раз в сутки.
-        /// </summary>
-        private void StartClockSync(CancellationToken token)
-        {
-            _clockSyncTimer.Tick += ClockSyncTimer_Tick;
-
-            if (!_settingsDb.GetSyncDeviceClock())
-            {
-                Logger.Info("Часы устройства: синхронизация отключена настройкой");
-                return;
-            }
-
-            _clockSyncTimer.Interval = (int)ClockSyncNormalInterval.TotalMilliseconds;
-            _clockSyncTimer.Start();
-
-            _ = SyncAlcoClockAsync(token);
-        }
-
-        private void SetClockSyncRetry()
-        {
-            _clockSyncTimer.Interval = (int)ClockSyncRetryInterval.TotalMilliseconds;
-        }
-
-        private void SetClockSyncNormal()
-        {
-            _clockSyncTimer.Interval = (int)ClockSyncNormalInterval.TotalMilliseconds;
-        }
-
-        private async void ClockSyncTimer_Tick(object sender, EventArgs e)
-        {
-            try
-            {
-                await SyncAlcoClockAsync(_cts.Token);
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (Exception ex)
-            {
-                Logger.Error("ClockSyncTimer error", ex);
-            }
-        }
-
-        private async Task SyncAlcoClockAsync(CancellationToken token)
-        {
-            if (Interlocked.Exchange(ref _clockSyncBusy, 1) != 0)
-                return;
-
-            try
-            {
-                if (!_settingsDb.GetSyncDeviceClock())
-                {
-                    _clockSyncTimer.Stop();
-                    Logger.Info("Часы устройства: синхронизация отключена настройкой");
-                    return;
-                }
-
-                token.ThrowIfCancellationRequested();
-
-                AlcoDeviceContext[] devices = _alcoDevices.ToArray();
-                if (devices.Length == 0)
-                {
-                    SetClockSyncNormal();
-                    Logger.Info("Часы устройств: алкотестеры не настроены");
-                    return;
-                }
-
-                bool retry = false;
-                foreach (AlcoDeviceContext device in devices)
-                {
-                    token.ThrowIfCancellationRequested();
-                    if (await SyncAlcoClockDeviceAsync(device, token))
-                        retry = true;
-                }
-
-                if (retry)
-                    SetClockSyncRetry();
-                else
-                    SetClockSyncNormal();
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                SetClockSyncRetry();
-                Logger.Warning($"Часы устройства: ошибка синхронизации: {ex.Message}; повтор через 10 мин");
-            }
-            finally
-            {
-                Interlocked.Exchange(ref _clockSyncBusy, 0);
-            }
-        }
-
-        /// <summary>Возвращает true, если нужен повтор синхронизации этого устройства.</summary>
-        private async Task<bool> SyncAlcoClockDeviceAsync(AlcoDeviceContext device,
-            CancellationToken token)
-        {
-            try
-            {
-                string stat = await device.Reader.GetRequestCmd(
-                    AlcoClockSync.BuildGetStatCommand(), token);
-
-                if (string.IsNullOrEmpty(stat) || stat.StartsWith("Message :", StringComparison.Ordinal))
-                {
-                    Logger.Warning($"Часы устройства [{device.IpAddress}]: не удалось получить статус: " +
-                                   $"{RequestAlcoReader.Snippet(stat)}; повтор через 10 мин");
-                    return true;
-                }
-
-                if (!AlcoClockSync.IsDeviceIdle(stat))
-                {
-                    Logger.Info($"Часы устройства [{device.IpAddress}]: не в режиме ожидания, " +
-                                "синхронизация отложена на 10 минут");
-                    return true;
-                }
-
-                string timeJson = await device.Reader.GetRequestCmd(
-                    AlcoClockSync.BuildGetTimeCommand(), token);
-
-                if (!AlcoClockSync.TryParseDeviceTime(timeJson,
-                        out DateTime deviceTime, out string parseError))
-                {
-                    Logger.Warning($"Часы устройства [{device.IpAddress}]: {parseError}; " +
-                                   "повтор через 10 мин");
-                    return true;
-                }
-
-                DateTime pcTime = DateTime.Now;
-                if (!AlcoClockSync.IsDriftSignificant(deviceTime, pcTime, out TimeSpan drift))
-                {
-                    Logger.Info($"Часы устройства [{device.IpAddress}]: " +
-                                $"расхождение {AlcoClockSync.FormatDrift(drift)}, в норме");
-                    return false;
-                }
-
-                Logger.Info($"Часы устройства [{device.IpAddress}]: " +
-                            $"расхождение {AlcoClockSync.FormatDrift(drift)}, синхронизация...");
-
-                string setResult = await device.Reader.GetRequestCmd(
-                    AlcoClockSync.BuildSetTimeCommand(pcTime), token);
-
-                if (!AlcoClockSync.IsSetTimeSuccess(setResult))
-                {
-                    Logger.Warning($"Часы устройства [{device.IpAddress}]: не удалось установить время: " +
-                                   $"{RequestAlcoReader.Snippet(setResult)}; повтор через 10 мин");
-                    return true;
-                }
-
-                Logger.Info($"Часы устройства [{device.IpAddress}] синхронизированы");
-                return false;
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"Часы устройства [{device.IpAddress}]: ошибка синхронизации: " +
-                               $"{ex.Message}; повтор через 10 мин");
-                return true;
-            }
-        }
-
-        /// <summary>
-        /// Запускает опрос устройства с чекпоинтом, повторами getLog и догонкой
-        /// пропущенных записей (P2.5).
-        /// </summary>
-        private void StartPolling(CancellationToken token)
-        {
-            if (_alcoDevices.Count == 0)
-            {
-                Logger.Warning("Алкотестеры не настроены: опрос не запущен");
-                return;
-            }
-
-            foreach (AlcoDeviceContext device in _alcoDevices)
-            {
-                AlcoDeviceContext context = device;
-                context.Cts = CancellationTokenSource.CreateLinkedTokenSource(token);
-
-                var polling = new AlcoPollingService(
-                    (request, ct) => context.Reader.GetRequestCmd(request, ct),
-                    () => _settingsDb.GetAlcoDeviceCheckpoint(context.IpAddress),
-                    value => _settingsDb.SetAlcoDeviceCheckpoint(context.IpAddress, value),
-                    (result, ct) => _measurementProcessor.ProcessAsync(result, context.IpAddress, ct),
-                    (ms, ct) => Task.Delay(ms, ct),
-                    info: message => Logger.Info($"[{context.IpAddress}] {message}"),
-                    warning: message => Logger.Warning($"[{context.IpAddress}] {message}"),
-                    health: (connected, failures) =>
-                        ReportAlcoHealth(context.IpAddress, connected, failures));
-
-                _ = polling.RunAsync(context.Cts.Token);
-            }
-        }
-
-        private void StopAlcoDevices()
-        {
-            foreach (AlcoDeviceContext device in _alcoDevices)
-            {
-                try
-                {
-                    device.Cts?.Cancel();
-                    device.Cts?.Dispose();
-                }
-                catch (Exception ex)
-                {
-                    Logger.Warning($"Алкотестер {device.IpAddress}: ошибка остановки опроса: {ex.Message}");
-                }
-
-                try
-                {
-                    device.Reader?.Dispose();
-                }
-                catch
-                {
-                    // Не критично при перезапуске опроса.
-                }
-            }
-
-            _alcoDevices.Clear();
-        }
-
-        private void RestartAlcoDevices()
-        {
-            if (_exitRequested)
-                return;
-
-            StopAlcoDevices();
-
-            foreach (AlcoDeviceSetting device in _settingsDb.GetAlcoDevices())
-            {
-                _alcoDevices.Add(new AlcoDeviceContext
-                {
-                    IpAddress = device.IpAddress,
-                    Name = device.Name,
-                    Reader = new RequestAlcoReader(device.IpAddress)
-                });
-            }
-
-            UpdateAlcoStatus();
-            StartPolling(_cts.Token);
-            SyncWatchdogDeviceList();
-
-            Logger.Info($"Алкотестеры: опрос перезапущен, устройств: {_alcoDevices.Count}");
-        }
-
-        private void UpdateAlcoStatus()
-        {
             UpdateConnectionStatus();
         }
 
-        private void StartWatchdog(CancellationToken token)
+        private void DeviceHealthMonitor_HealthChanged(object sender,
+            ConnectionHealthChangedEventArgs e)
         {
-            _watchdogTimer.Interval = 30000;
-            _watchdogTimer.Tick += WatchdogTimer_Tick;
-            _watchdogTimer.Start();
-
-            _ = CheckInnerageAsync(token);
-        }
-
-        private async void WatchdogTimer_Tick(object sender, EventArgs e)
-        {
-            try
-            {
-                await CheckInnerageAsync(_cts.Token);
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (Exception ex)
-            {
-                Logger.Error("Watchdog timer error", ex);
-            }
-        }
-
-        private async Task CheckInnerageAsync(CancellationToken token)
-        {
-            if (Interlocked.Exchange(ref _watchdogBusy, 1) != 0)
+            if (IsDisposed)
                 return;
 
-            try
-            {
-                token.ThrowIfCancellationRequested();
-                string error = await requestInner.CheckAvailabilityAsync(token);
-                UpdateInnerageHealth(error == null, error);
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                UpdateInnerageHealth(false, ex.Message);
-            }
-            finally
-            {
-                Interlocked.Exchange(ref _watchdogBusy, 0);
-            }
-        }
-
-        private void UpdateInnerageHealth(bool online, string error)
-        {
             if (InvokeRequired)
             {
-                try { BeginInvoke(new Action(() => UpdateInnerageHealth(online, error))); }
+                try { BeginInvoke(new Action(() => HandleHealthChanged(e))); }
                 catch { }
                 return;
             }
 
-            if (online)
-            {
-                bool wasOffline = _innerageOnline == false;
-                _innerageOnline = true;
-                _innerageFailures = 0;
-                _innerageError = null;
-
-                if (wasOffline)
-                {
-                    Logger.Info("Watchdog: Innerage восстановлен");
-                    NotifyWatchdog("Связь с Innerage восстановлена.", false);
-                }
-            }
-            else
-            {
-                _innerageFailures++;
-                _innerageError = error;
-
-                if (_innerageFailures >= 3 && _innerageOnline != false)
-                {
-                    _innerageOnline = false;
-                    Logger.Warning($"Watchdog: Innerage недоступен " +
-                                   $"({_innerageFailures} проверки подряд): {error}");
-                    NotifyWatchdog("Нет связи с Innerage. Проверьте сеть и настройки.", true);
-                }
-            }
-
-            UpdateConnectionStatus();
+            HandleHealthChanged(e);
         }
 
-        private void ReportAlcoHealth(string ipAddress, bool connected, int failures)
+        private void HandleHealthChanged(ConnectionHealthChangedEventArgs e)
         {
-            if (InvokeRequired)
-            {
-                try { BeginInvoke(new Action(() => ReportAlcoHealth(ipAddress, connected, failures))); }
-                catch { }
+            if (IsDisposed)
                 return;
-            }
 
-            if (!_alcoDevices.Exists(d =>
-                    string.Equals(d.IpAddress, ipAddress, StringComparison.OrdinalIgnoreCase)))
-            {
-                return;
-            }
-
-            _alcoFailures[ipAddress] = failures;
-            bool known = _alcoOnline.TryGetValue(ipAddress, out bool wasOnline);
-
-            if (connected)
-            {
-                if (known && !wasOnline)
-                {
-                    Logger.Info($"Watchdog: алкотестер {ipAddress} восстановлен");
-                    NotifyWatchdog($"Связь с алкотестером {ipAddress} восстановлена.", false);
-                }
-
-                _alcoOnline[ipAddress] = true;
-            }
-            else if (failures >= 3)
-            {
-                if (!known || wasOnline)
-                {
-                    Logger.Warning($"Watchdog: алкотестер {ipAddress} не отвечает " +
-                                   $"({failures} ошибок подряд)");
-                    NotifyWatchdog($"Нет связи с алкотестером {ipAddress}.", true);
-                }
-
-                _alcoOnline[ipAddress] = false;
-            }
-
-            UpdateConnectionStatus();
-        }
-
-        private void SyncWatchdogDeviceList()
-        {
-            var current = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (AlcoDeviceContext device in _alcoDevices)
-                current.Add(device.IpAddress);
-
-            var stale = new List<string>();
-            foreach (string ip in _alcoOnline.Keys)
-            {
-                if (!current.Contains(ip))
-                    stale.Add(ip);
-            }
-
-            foreach (string ip in stale)
-            {
-                _alcoOnline.Remove(ip);
-                _alcoFailures.Remove(ip);
-            }
+            if (!string.IsNullOrEmpty(e.NotificationMessage))
+                NotifyWatchdog(e.NotificationMessage, e.NotificationIsError);
 
             UpdateConnectionStatus();
         }
@@ -734,21 +325,22 @@ namespace AlcoBarrier
             Color green = Color.FromArgb(198, 239, 206);
             Color red = Color.FromArgb(255, 199, 206);
             Color orange = Color.FromArgb(255, 235, 156);
+            ConnectionHealthSnapshot health = _deviceHealthMonitor.GetSnapshot();
 
             if (toolStripStatusLabel1 != null)
             {
-                if (_innerageOnline == true)
+                if (health.InnerageOnline == true)
                 {
                     toolStripStatusLabel1.Text = "Innerage: OK";
                     toolStripStatusLabel1.BackColor = green;
                     toolStripStatusLabel1.ToolTipText = "Связь с Innerage есть";
                 }
-                else if (_innerageOnline == false)
+                else if (health.InnerageOnline == false)
                 {
                     toolStripStatusLabel1.Text = "Innerage: нет связи";
                     toolStripStatusLabel1.BackColor = red;
                     toolStripStatusLabel1.ToolTipText =
-                        _innerageError ?? "Нет связи с Innerage";
+                        health.InnerageError ?? "Нет связи с Innerage";
                 }
                 else
                 {
@@ -760,15 +352,15 @@ namespace AlcoBarrier
 
             if (toolStripStatusLabel2 != null)
             {
-                int total = _alcoDevices.Count;
+                int total = health.DeviceAddresses.Count;
                 int online = 0;
                 int offline = 0;
                 var details = new List<string>();
 
-                foreach (AlcoDeviceContext device in _alcoDevices)
+                foreach (string address in health.DeviceAddresses)
                 {
                     string state;
-                    if (!_alcoOnline.TryGetValue(device.IpAddress, out bool isOnline))
+                    if (!health.TryGetAlcoOnline(address, out bool isOnline))
                     {
                         state = "проверка";
                     }
@@ -783,10 +375,8 @@ namespace AlcoBarrier
                         offline++;
                     }
 
-                    int failures = _alcoFailures.TryGetValue(device.IpAddress, out int count)
-                        ? count
-                        : 0;
-                    details.Add(device.IpAddress + " — " + state +
+                    int failures = health.GetAlcoFailures(address);
+                    details.Add(address + " — " + state +
                                 (failures > 0 ? $" ({failures})" : string.Empty));
                 }
 
@@ -1038,21 +628,10 @@ namespace AlcoBarrier
             int syncMinutes = _settingsDb.GetSyncMinutes();
             _employeeSyncService.StartPeriodic(syncMinutes, _cts.Token);
 
-            RestartAlcoDevices();
+            if (!_exitRequested)
+                _alcoDevicePool.Restart(_cts.Token);
 
-            if (_settingsDb.GetSyncDeviceClock())
-            {
-                _clockSyncTimer.Interval = (int)ClockSyncNormalInterval.TotalMilliseconds;
-                if (!_clockSyncTimer.Enabled)
-                    _clockSyncTimer.Start();
-
-                _ = SyncAlcoClockAsync(_cts.Token);
-            }
-            else
-            {
-                _clockSyncTimer.Stop();
-                Logger.Info("Часы устройства: синхронизация отключена настройкой");
-            }
+            _clockSyncService.ApplySettings(_cts.Token);
 
             string configuredPath = _settingsDb.GetDataPath();
             string effectivePath = string.IsNullOrWhiteSpace(configuredPath)
@@ -1110,10 +689,8 @@ namespace AlcoBarrier
             _employeeSyncService?.Dispose();
             _logRetentionService?.Dispose();
             _blockRetryScheduler?.Dispose();
-            _clockSyncTimer.Stop();
-            _clockSyncTimer.Dispose();
-            _watchdogTimer.Stop();
-            _watchdogTimer.Dispose();
+            _clockSyncService?.Dispose();
+            _deviceHealthMonitor?.Dispose();
 
             if (_notifyIcon != null)
             {
@@ -1123,7 +700,7 @@ namespace AlcoBarrier
             }
 
             _cts.Cancel();
-            StopAlcoDevices();
+            _alcoDevicePool?.StopAll();
 
             requestInner?.Dispose();
         }

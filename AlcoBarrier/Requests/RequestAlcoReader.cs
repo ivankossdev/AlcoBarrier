@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
@@ -10,7 +10,7 @@ namespace AlcoBarrier
 {
     // ИЗМЕНЕНО (этап C1): реализует IDisposable, HttpClient с таймаутом,
     // HttpResponseMessage в using. Убран неиспользуемый using Newtonsoft.Json.
-    public class RequestAlcoReader : IDisposable
+    public class RequestAlcoReader : IAlcoReader
     {
         private readonly HttpClient client;
         private readonly string IpAddress;
