@@ -110,8 +110,8 @@ namespace AlcoBarrier
 
             var hint = new Label
             {
-                Text = "IP, логин, пароль и API-KEY Innerage, а также каталог данных " +
-                       "применяются после перезапуска. Список алкотестеров — сразу после сохранения.",
+                Text = "IP, логин, пароль и API-KEY Innerage, каталог данных — после перезапуска; " +
+                       "алкотестеры — сразу.",
                 AutoSize = true,
                 ForeColor = SystemColors.GrayText,
                 Padding = new Padding(12, 0, 12, 0)
