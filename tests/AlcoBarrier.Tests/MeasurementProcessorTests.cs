@@ -16,7 +16,7 @@ namespace AlcoBarrier.Tests
             "\"Code\":4,\"Result\":0.00,\"WiegandLSB\":40452}]}";
 
         [Fact]
-        public async Task PositiveMeasurement_BlocksCardAndReportsRowBeforeLogWrite()
+        public async Task PositiveMeasurement_BlocksCardAndReportsRowAfterLogWrite()
         {
             using (var temp = new TempDirectory())
             {
@@ -44,7 +44,28 @@ namespace AlcoBarrier.Tests
                 Assert.Equal("1.10 мг/л", received[0].Promille);
                 Assert.NotNull(blockedValue);
                 Assert.True(blockedValue.Value);
-                Assert.Equal(0, rowsInLogWhenEventRaised);
+                Assert.Equal(1, rowsInLogWhenEventRaised);
+                Assert.Single(env.LogUsersStore.ReadRows());
+            }
+        }
+
+        [Fact]
+        public async Task DuplicateMeasurement_OnRetry_DoesNotRaiseGridEventAgain()
+        {
+            using (var temp = new TempDirectory())
+            {
+                MeasurementEnvironment env = CreateEnvironment(temp);
+                int received = 0;
+                env.Processor.MeasurementReceived += (sender, args) => received++;
+                env.Client.BlockedUserHandler = (block, address, hex, template, token) =>
+                    Task.FromResult(true);
+
+                await env.Processor.ProcessAsync(PositiveMeasurementWithCard, "10.0.0.1",
+                    CancellationToken.None);
+                await env.Processor.ProcessAsync(PositiveMeasurementWithCard, "10.0.0.1",
+                    CancellationToken.None);
+
+                Assert.Equal(1, received);
                 Assert.Single(env.LogUsersStore.ReadRows());
             }
         }

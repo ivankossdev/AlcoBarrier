@@ -63,8 +63,8 @@ namespace AlcoBarrier
         }
 
         /// <summary>
-        /// Событие для UI поднимается в тот же момент, что и прежний вызов
-        /// AddRowToGrid: до записи в loguser и до блокировки.
+        /// Событие для UI поднимается после успешной записи новой строки в loguser
+        /// и до операции блокировки/разблокировки карты.
         /// </summary>
         internal event EventHandler<MeasurementReceivedEventArgs> MeasurementReceived;
 
@@ -76,10 +76,6 @@ namespace AlcoBarrier
 
             if (rows[0] != null && rows[1] != null && rows[2] != null)
             {
-                MeasurementReceived?.Invoke(this,
-                    new MeasurementReceivedEventArgs(rows[0], rows[1], rows[2], rows[3], rows[4],
-                        deviceIp));
-
                 string memAddr = MyJson.GetMemAddr(result);
                 bool inserted = await Task.Run(
                     () => _logUsersStore.WriteRow(rows, memAddr, deviceIp), token);
@@ -88,6 +84,16 @@ namespace AlcoBarrier
                 {
                     Logger.Info($"loguser: запись MemAddr={memAddr} ({deviceIp}) уже есть, " +
                                 "дубль не записан");
+                }
+
+                // Строку в таблицу показываем только после успешной записи в loguser
+                // и только для новой записи: повторная обработка после сбоя не должна
+                // добавлять в окно дубль.
+                if (inserted)
+                {
+                    MeasurementReceived?.Invoke(this,
+                        new MeasurementReceivedEventArgs(rows[0], rows[1], rows[2], rows[3],
+                            rows[4], deviceIp));
                 }
 
                 // ИЗМЕНЕНО (пункт 4): «карта не передана» и «карта неизвестна» —
