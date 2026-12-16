@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
-using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Windows.Forms;
@@ -11,8 +10,8 @@ namespace AlcoBarrier
 {
     /// <summary>
     /// Диалог настроек.
-    /// ДОБАВЛЕНО (P1): раньше настройки можно было менять только правкой SQLite.
-    /// Значения хранятся в settings.db; каталог данных применяется после перезапуска.
+    /// Значения хранятся в settings.db; IP и учётные данные Innerage применяются
+    /// после перезапуска. Каталог данных фиксированный.
     /// </summary>
     internal sealed class SettingsForm : Form
     {
@@ -36,7 +35,12 @@ namespace AlcoBarrier
         private readonly TextBox _syncMinutes = new TextBox();
         private readonly TextBox _gridRows = new TextBox();
         private readonly TextBox _logRetentionDays = new TextBox();
-        private readonly TextBox _dataPath = new TextBox();
+        private readonly Label _dataPathInfo = new Label
+        {
+            AutoSize = true,
+            MaximumSize = new Size(340, 0),
+            ForeColor = SystemColors.GrayText
+        };
         private string _originalAuthorization = string.Empty;
         private bool _authorizationUnparsed;
         private readonly CheckBox _autostart = new CheckBox
@@ -104,13 +108,13 @@ namespace AlcoBarrier
             AddRow(table, "Синхронизация, минуты (0 — только при старте):", _syncMinutes);
             AddRow(table, "Строк в таблице замеров:", _gridRows);
             AddRow(table, "Хранить логи, дней (0 — не удалять):", _logRetentionDays);
-            AddRow(table, "Каталог данных (пусто — по умолчанию):", _dataPath);
+            AddRow(table, "Каталог данных (фиксированный):", _dataPathInfo);
             AddRow(table, string.Empty, _syncDeviceClock);
             AddRow(table, string.Empty, _autostart);
 
             var hint = new Label
             {
-                Text = "IP, логин, пароль и API-KEY Innerage, каталог данных — после перезапуска; " +
+                Text = "IP, логин, пароль и API-KEY Innerage — после перезапуска; " +
                        "алкотестеры — сразу.",
                 AutoSize = true,
                 ForeColor = SystemColors.GrayText,
@@ -198,7 +202,7 @@ namespace AlcoBarrier
             _syncMinutes.Text = _settings.GetSyncMinutes().ToString(CultureInfo.InvariantCulture);
             _gridRows.Text = _settings.GetGridRowsLimit().ToString(CultureInfo.InvariantCulture);
             _logRetentionDays.Text = _settings.GetLogRetentionDays().ToString(CultureInfo.InvariantCulture);
-            _dataPath.Text = _settings.GetDataPath();
+            _dataPathInfo.Text = DataDirectory.DataPath;
             _syncDeviceClock.Checked = _settings.GetSyncDeviceClock();
             _autostart.Checked = _settings.GetAutostart();
         }
@@ -299,21 +303,6 @@ namespace AlcoBarrier
             if (!TryReadInt(_gridRows.Text, 1, 10000, "строк в таблице", out int gridRows)) return;
             if (!TryReadInt(_logRetentionDays.Text, 0, 3650, "хранение логов", out int logRetentionDays)) return;
 
-            string dataPath = _dataPath.Text.Trim();
-            if (dataPath.Length > 0)
-            {
-                try
-                {
-                    dataPath = Path.GetFullPath(dataPath);
-                    Directory.CreateDirectory(dataPath);
-                }
-                catch (Exception ex)
-                {
-                    ShowError("Некорректный каталог данных: " + ex.Message);
-                    return;
-                }
-            }
-
             try
             {
                 _settings.ReWriteSettingsInner(
@@ -324,7 +313,7 @@ namespace AlcoBarrier
                     "0",
                     "0",
                     syncMinutes.ToString(CultureInfo.InvariantCulture),
-                    dataPath,
+                    string.Empty,
                     gridRows.ToString(CultureInfo.InvariantCulture),
                     _autostart.Checked ? "1" : "0",
                     logRetentionDays.ToString(CultureInfo.InvariantCulture),

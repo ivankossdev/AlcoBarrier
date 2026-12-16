@@ -245,11 +245,19 @@ namespace AlcoBarrier
             return GetIntSetting("GridRowsLimit", DefaultGridRowsLimit);
         }
 
-        /// <summary>Каталог данных; пустая строка — каталог по умолчанию (%ProgramData%\AlcoBarrier).</summary>
+        /// <summary>
+        /// Устаревшая настройка каталога данных. Используется только для разовой
+        /// миграции старых установок в фиксированный каталог.
+        /// </summary>
         public string GetDataPath()
         {
             string[] res = Read($"SELECT DataPath FROM {InnerTable} LIMIT 1;");
             return res == null || res[0] == null ? string.Empty : res[0];
+        }
+
+        public void ClearDataPath()
+        {
+            Write($"UPDATE {InnerTable} SET DataPath = '' WHERE id = 1;");
         }
 
         /// <summary>Автозапуск при входе в систему (по умолчанию включён).</summary>

@@ -477,22 +477,12 @@ namespace AlcoBarrier
 
         /// <summary>
         /// Перечитывает настройки после диалога: интервал синхронизации, лимит строк,
-        /// срок хранения логов и автозапуск применяются сразу; смена каталога данных —
-        /// после перезапуска.
+        /// срок хранения логов и автозапуск применяются сразу.
         /// </summary>
         private void ReloadRuntimeSettings()
         {
-            SettingsApplyResult result = _host.ApplySettings(!_exitRequested);
-            _gridRowsLimit = result.GridRowsLimit;
+            _gridRowsLimit = _host.ApplySettings(!_exitRequested);
             TrimGridRows();
-
-            if (!string.IsNullOrEmpty(result.ChangedDataPath))
-            {
-                MessageBox.Show(this,
-                    "Каталог данных изменён. Он будет использован после перезапуска приложения:\n" +
-                    result.ChangedDataPath,
-                    "AlcoBarrier", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            }
         }
 
         private void MainForm_FormClosing(object sender, FormClosingEventArgs e)

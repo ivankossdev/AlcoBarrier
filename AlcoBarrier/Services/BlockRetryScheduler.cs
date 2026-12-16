@@ -23,6 +23,7 @@ namespace AlcoBarrier
         private readonly Timer _timer;
         private readonly Dictionary<string, BlockRetryState> _retries =
             new Dictionary<string, BlockRetryState>();
+        private readonly object _retryLock = new object();
 
         private int _busy;
         private CancellationToken _token;
@@ -92,7 +93,7 @@ namespace AlcoBarrier
                 {
                     Logger.Error($"events: некорректная blockdate '{snapshot[6]}' у события id={snapshot[0]}, запись удалена");
                     await _eventQueue.DeleteAsync(snapshot[0], token);
-                    _retries.Remove(snapshot[0]);
+                    RemoveRetry(snapshot[0]);
                     continue;
                 }
 
@@ -116,7 +117,7 @@ namespace AlcoBarrier
                     {
                         Logger.Error($"events: некорректная blockdate '{s[6]}' у события id={s[0]}, запись удалена");
                         await _eventQueue.DeleteAsync(s[0], token);
-                        _retries.Remove(s[0]);
+                        RemoveRetry(s[0]);
                         continue;
                     }
 
@@ -144,7 +145,7 @@ namespace AlcoBarrier
                             Logger.Info($"events: событие id={s[0]} устарело — у карты есть " +
                                         "более новый обработанный замер, запись удалена");
                             await _eventQueue.DeleteAsync(s[0], token);
-                            _retries.Remove(s[0]);
+                            RemoveRetry(s[0]);
                             continue;
                         }
                     }
@@ -153,13 +154,13 @@ namespace AlcoBarrier
                     // или карту уже удалили/изменили в Innerage, старая команда возвращает 500
                     // (например, Address=U7 больше не существует). Перед операцией
                     // перечитываем актуальные данные по коду карты.
-                    string[] fresh = await Task.Run(() => _employeesDb.GetUserParam(s[1]), token);
+                    string[] fresh = await ResolveFreshCardAsync(s[1], token);
                     if (fresh == null)
                     {
-                        Logger.Warning($"events: карта {s[1]} отсутствует в employees, " +
-                                       $"операция по событию id={s[0]} невозможна — запись удалена");
-                        await _eventQueue.DeleteAsync(s[0], token);
-                        _retries.Remove(s[0]);
+                        string actionName = isBlock ? "блокировка" : "разблокировка";
+                        ScheduleBlockRetry(s[0], isBlock, RetryReason.CardMapping,
+                            $"events: карта {s[1]} не найдена или неоднозначна в employees, " +
+                            $"{actionName} события id={s[0]} отложена; событие оставлено в events");
                         continue;
                     }
 
@@ -168,12 +169,12 @@ namespace AlcoBarrier
                     {
                         // ИЗМЕНЕНО (пункт 5): удаление — тоже вне UI-потока и под семафором.
                         await _eventQueue.DeleteAsync(s[0], token);
-                        _retries.Remove(s[0]);
+                        RemoveRetry(s[0]);
                     }
                     else
                     {
                         // Событие остаётся в events и будет повторено с нарастающей паузой.
-                        ScheduleBlockRetry(s[0], isBlock);
+                        ScheduleBlockRetry(s[0], isBlock, RetryReason.Innerage);
                     }
                 }
             }
@@ -183,38 +184,141 @@ namespace AlcoBarrier
 
         // Пункт 2: состояние повторов для конкретного события. Хранится в памяти,
         // поэтому после перезапуска приложения события из events пробуются сразу.
+        private enum RetryReason
+        {
+            Innerage,
+            CardMapping
+        }
+
         private sealed class BlockRetryState
         {
             public int Failures { get; set; }
             public DateTime NextAttempt { get; set; }
+            public RetryReason Reason { get; set; }
         }
 
         private bool IsBlockAttemptDue(string id, DateTime now)
         {
-            return !_retries.TryGetValue(id, out BlockRetryState state) || state.NextAttempt <= now;
+            lock (_retryLock)
+            {
+                return !_retries.TryGetValue(id, out BlockRetryState state) ||
+                       state.NextAttempt <= now;
+            }
         }
 
-        private void ScheduleBlockRetry(string id, bool isBlock)
+        private void RemoveRetry(string id)
         {
-            if (!_retries.TryGetValue(id, out BlockRetryState state))
+            lock (_retryLock)
             {
-                state = new BlockRetryState();
-                _retries[id] = state;
+                _retries.Remove(id);
+            }
+        }
+
+        /// <summary>
+        /// Ищет актуальную карту по стабильному Wiegand-коду и всем его вариантам,
+        /// которые использовались при первичном распознавании записи.
+        /// </summary>
+        private async Task<string[]> ResolveFreshCardAsync(string cardIdentity, CancellationToken token)
+        {
+            if (ulong.TryParse(cardIdentity, NumberStyles.Integer, CultureInfo.InvariantCulture,
+                    out ulong wiegandCode))
+            {
+                foreach (string candidate in MyJson.GetCardCodeCandidates(wiegandCode))
+                {
+                    string[] data = await Task.Run(
+                        () => _employeesDb.GetUserParam(candidate, false), token);
+                    if (data != null)
+                        return data;
+                }
+
+                return null;
             }
 
-            state.Failures++;
+            return await Task.Run(
+                () => _employeesDb.GetUserParam(cardIdentity, false), token);
+        }
 
-            // Пауза 5, 10, 20, 40, 80, 160, 300, 300... секунд: не долбим недоступный
-            // Innerage каждые 5 секунд и не заливаем лог одинаковыми предупреждениями.
-            int delaySeconds = CalculateDelaySeconds(state.Failures);
-            state.NextAttempt = DateTime.Now.AddSeconds(delaySeconds);
+        private void ScheduleBlockRetry(string id, bool isBlock, RetryReason reason,
+            string firstFailureMessage = null)
+        {
+            int delaySeconds;
+            bool firstFailure;
 
-            if (state.Failures == 1)
+            lock (_retryLock)
             {
-                string actionName = isBlock ? "блокировка" : "разблокировка";
-                Logger.Warning($"Innerage: {actionName} события id={id} не выполнена, событие оставлено в events, " +
-                               $"повтор через {delaySeconds} с");
+                if (!_retries.TryGetValue(id, out BlockRetryState state))
+                {
+                    state = new BlockRetryState();
+                    _retries[id] = state;
+                }
+
+                state.Failures++;
+                state.Reason = reason;
+
+                // Пауза 5, 10, 20, 40, 80, 160, 300, 300... секунд: не долбим недоступный
+                // Innerage каждые 5 секунд и не заливаем лог одинаковыми предупреждениями.
+                delaySeconds = CalculateDelaySeconds(state.Failures);
+                state.NextAttempt = DateTime.Now.AddSeconds(delaySeconds);
+                firstFailure = state.Failures == 1;
             }
+
+            if (firstFailure)
+            {
+                if (!string.IsNullOrEmpty(firstFailureMessage))
+                {
+                    Logger.Warning(firstFailureMessage);
+                }
+                else
+                {
+                    string actionName = isBlock ? "блокировка" : "разблокировка";
+                    Logger.Warning($"Innerage: {actionName} события id={id} не выполнена, событие оставлено в events, " +
+                                   $"повтор через {delaySeconds} с");
+                }
+            }
+        }
+
+        /// <summary>
+        /// Watchdog сообщил, что Innerage снова доступен. События, ожидавшие именно
+        /// Innerage, повторяем на ближайшем тике таймера, не дожидаясь их backoff.
+        /// События, ожидающие появления карты в employees, не трогаем.
+        /// </summary>
+        internal void OnInnerageRecovered()
+        {
+            int count = ResetRetries(RetryReason.Innerage);
+            if (count > 0)
+                Logger.Info($"Innerage: восстановлен — немедленный повтор событий: {count}");
+        }
+
+        /// <summary>
+        /// Синхронизация сотрудников завершилась успешно. События, ожидавшие
+        /// сопоставления карты, пробуем сразу: возможно, нужная карта уже появилась.
+        /// </summary>
+        internal void OnEmployeesSynchronized()
+        {
+            int count = ResetRetries(RetryReason.CardMapping);
+            if (count > 0)
+                Logger.Info($"employees: синхронизирована — немедленный повтор событий, " +
+                            $"ожидающих карту: {count}");
+        }
+
+        private int ResetRetries(RetryReason reason)
+        {
+            int count = 0;
+
+            lock (_retryLock)
+            {
+                foreach (BlockRetryState state in _retries.Values)
+                {
+                    if (state.Reason != reason)
+                        continue;
+
+                    state.Failures = 0;
+                    state.NextAttempt = DateTime.MinValue;
+                    count++;
+                }
+            }
+
+            return count;
         }
 
         internal static int CalculateDelaySeconds(int failures)
@@ -224,10 +328,13 @@ namespace AlcoBarrier
 
         private void PruneBlockRetries(HashSet<string> aliveIds)
         {
-            if (_retries.Count == 0) return;
+            lock (_retryLock)
+            {
+                if (_retries.Count == 0) return;
 
-            foreach (string id in _retries.Keys.Where(k => !aliveIds.Contains(k)).ToList())
-                _retries.Remove(id);
+                foreach (string id in _retries.Keys.Where(k => !aliveIds.Contains(k)).ToList())
+                    _retries.Remove(id);
+            }
         }
 
         public void Dispose()

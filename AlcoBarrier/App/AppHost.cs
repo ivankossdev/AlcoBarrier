@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -14,18 +13,6 @@ namespace AlcoBarrier
         }
 
         internal string Text { get; }
-    }
-
-    internal sealed class SettingsApplyResult
-    {
-        internal SettingsApplyResult(int gridRowsLimit, string changedDataPath)
-        {
-            GridRowsLimit = gridRowsLimit;
-            ChangedDataPath = changedDataPath;
-        }
-
-        internal int GridRowsLimit { get; }
-        internal string ChangedDataPath { get; }
     }
 
     /// <summary>
@@ -51,6 +38,7 @@ namespace AlcoBarrier
         private readonly AlcoDevicePool _alcoDevicePool;
         private readonly ClockSyncService _clockSyncService;
         private readonly CardOperationLock _cardLocks = new CardOperationLock();
+        private readonly DeviceClockRegistry _clockOffsets = new DeviceClockRegistry();
         private int _logRetentionDays;
         private bool _started;
         private bool _shutdown;
@@ -60,14 +48,13 @@ namespace AlcoBarrier
             // ИЗМЕНЕНО (P1): данные и логи живут в постоянном каталоге
             // (%ProgramData%\AlcoBarrier), а не в текущем рабочем каталоге процесса.
             DataDirectory.Initialize();
-            Logger.Initialize(Path.Combine(DataDirectory.RootPath, "logs"));
+            Logger.Initialize(DataDirectory.LogsPath);
 
             _settingsDb = new SettingsDB("settings") { Path = DataDirectory.SettingsPath };
             _settingsDb.CreateDB();
             EnsureSettings(_settingsDb);
+            MigrateLegacyDataPathIfNeeded();
 
-            DataDirectory.SetDataPath(_settingsDb.GetDataPath());
-            Logger.Initialize(DataDirectory.LogsPath);
             _logRetentionService = new LogRetentionService(_settingsDb, DataDirectory.LogsPath);
             _logRetentionDays = _settingsDb.GetLogRetentionDays();
 
@@ -95,26 +82,73 @@ namespace AlcoBarrier
 
             _eventQueue = new EventQueue(_eventsDb);
             _measurementProcessor = new MeasurementProcessor(_myJson, _logUsersStore, _employeesDb,
-                _innerageClient, _eventQueue, _cardLocks);
+                _innerageClient, _eventQueue, _cardLocks, _clockOffsets);
             _measurementProcessor.MeasurementReceived += (sender, args) =>
                 MeasurementReceived?.Invoke(this, args);
 
             _blockRetryScheduler = new BlockRetryScheduler(_employeesDb, _innerageClient, _eventQueue,
                 _cardLocks);
+            _employeeSyncService.StatusChanged += (sender, args) =>
+            {
+                if (args.Kind == EmployeeSyncStatusKind.Success)
+                    _blockRetryScheduler.OnEmployeesSynchronized();
+            };
 
             _deviceHealthMonitor = new DeviceHealthMonitor(_innerageClient);
             _deviceHealthMonitor.HealthChanged += (sender, args) =>
                 HealthChanged?.Invoke(this, args);
+            _deviceHealthMonitor.InnerageRecovered += (sender, args) =>
+                _blockRetryScheduler.OnInnerageRecovered();
 
             _alcoDevicePool = new AlcoDevicePool(_settingsDb, _measurementProcessor, _deviceHealthMonitor);
             _clockSyncService = new ClockSyncService(_settingsDb,
-                () => _alcoDevicePool.GetDeviceSnapshot());
+                () => _alcoDevicePool.GetDeviceSnapshot(), _clockOffsets);
 
             // ИЗМЕНЕНО (P1): сколько последних замеров держать в таблице.
             GridRowsLimit = _settingsDb.GetGridRowsLimit();
 
             // ИЗМЕНЕНО (P1): автозапуск при входе в систему.
             Autostart.Apply(_settingsDb.GetAutostart());
+        }
+
+        /// <summary>
+        /// Разовая миграция старого пользовательского каталога данных в фиксированный
+        /// корень. Настройка DataPath после этого больше не используется.
+        /// </summary>
+        private void MigrateLegacyDataPathIfNeeded()
+        {
+            string legacyPath = _settingsDb.GetDataPath();
+            if (string.IsNullOrWhiteSpace(legacyPath))
+                return;
+
+            string message = null;
+            bool migrated = false;
+            try
+            {
+                migrated = DataDirectory.MigrateLegacyDataPath(legacyPath, out message);
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"DataDirectory: ошибка переноса старого каталога '{legacyPath}'", ex);
+            }
+
+            if (!string.IsNullOrEmpty(message))
+            {
+                if (migrated)
+                    Logger.Info(message);
+                else
+                    Logger.Warning(message);
+            }
+
+            try
+            {
+                _settingsDb.ClearDataPath();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"DataDirectory: не удалось очистить устаревшую настройку DataPath: " +
+                               ex.Message);
+            }
         }
 
         internal SettingsDB SettingsDb
@@ -182,17 +216,18 @@ namespace AlcoBarrier
             {
                 // ИЗМЕНЕНО (P0.5): после стартовой синхронизации включаем периодическую.
                 _employeeSyncService.StartPeriodic(_settingsDb.GetSyncMinutes(), token);
-                _alcoDevicePool.StartPolling(token);
+                // Сначала запускаем синхронизацию часов, чтобы как можно раньше получить
+                // смещения для корректного порядка операций по картам.
                 _clockSyncService.Start(token);
+                _alcoDevicePool.StartPolling(token);
                 _deviceHealthMonitor.Start(token);
             }
         }
 
         /// <summary>
-        /// Применяет настройки после диалога. Возвращает данные, необходимые UI:
-        /// новый лимит строк и путь, о смене которого нужно сообщить пользователю.
+        /// Применяет настройки после диалога. Возвращает новый лимит строк для UI.
         /// </summary>
-        internal SettingsApplyResult ApplySettings(bool restartDevices)
+        internal int ApplySettings(bool restartDevices)
         {
             int gridRowsLimit = _settingsDb.GetGridRowsLimit();
             Autostart.Apply(_settingsDb.GetAutostart());
@@ -219,20 +254,11 @@ namespace AlcoBarrier
                 }
             }
 
-            string configuredPath = _settingsDb.GetDataPath();
-            string effectivePath = string.IsNullOrWhiteSpace(configuredPath)
-                ? DataDirectory.RootPath
-                : Path.GetFullPath(configuredPath);
-            string changedDataPath =
-                string.Equals(effectivePath, DataDirectory.DataPath, StringComparison.OrdinalIgnoreCase)
-                    ? null
-                    : effectivePath;
-
             GridRowsLimit = gridRowsLimit;
             Logger.Info($"Настройки применены: sync={syncMinutes}мин, " +
                         $"grid={gridRowsLimit} строк");
 
-            return new SettingsApplyResult(gridRowsLimit, changedDataPath);
+            return gridRowsLimit;
         }
 
         internal ConnectionHealthSnapshot GetHealthSnapshot()

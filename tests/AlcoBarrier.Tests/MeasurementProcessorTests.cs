@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -14,6 +15,22 @@ namespace AlcoBarrier.Tests
         private const string ZeroMeasurementWithCard =
             "{\"Records\":[{\"MemAddr\":102,\"Date\":\"2026-12-02\",\"Time\":\"10:05:00\"," +
             "\"Code\":4,\"Result\":0.00,\"WiegandLSB\":40452}]}";
+
+        private const string ZeroMeasurementEarlierClock =
+            "{\"Records\":[{\"MemAddr\":103,\"Date\":\"2026-12-02\",\"Time\":\"09:58:00\"," +
+            "\"Code\":4,\"Result\":0.00,\"WiegandLSB\":40452}]}";
+
+        private const string PositiveMeasurementWithWiegandPrefix =
+            "{\"Records\":[{\"MemAddr\":105,\"Date\":\"2026-12-02\",\"Time\":\"10:15:00\"," +
+            "\"Code\":5,\"Result\":1.10,\"WiegandLSB\":80904}]}";
+
+        private const string PositiveMeasurementUnknownCard =
+            "{\"Records\":[{\"MemAddr\":106,\"Date\":\"2026-12-02\",\"Time\":\"10:20:00\"," +
+            "\"Code\":5,\"Result\":1.10,\"WiegandLSB\":99999}]}";
+
+        private const string ZeroMeasurementUnknownCard =
+            "{\"Records\":[{\"MemAddr\":107,\"Date\":\"2026-12-02\",\"Time\":\"10:25:00\"," +
+            "\"Code\":4,\"Result\":0.00,\"WiegandLSB\":99999}]}";
 
         [Fact]
         public async Task PositiveMeasurement_BlocksCardAndReportsRowAfterLogWrite()
@@ -97,6 +114,82 @@ namespace AlcoBarrier.Tests
                 Assert.Equal("1A0000000000000000159E04", events[0][2]);
                 Assert.Equal(CardActions.Block, events[0][7]);
                 Assert.True(long.TryParse(events[0][8], out long measuredTicks) && measuredTicks > 0);
+            }
+        }
+
+        [Fact]
+        public async Task PendingEvent_UsesStableWiegandIdentity()
+        {
+            using (var temp = new TempDirectory())
+            {
+                MeasurementEnvironment env = CreateEnvironment(temp);
+                env.Client.BlockedUserHandler = (block, address, hex, template, token) =>
+                    Task.FromResult(false);
+
+                // 80904 >> 1 = 40452 — сотрудник находится по второму кандидату,
+                // а устойчивым идентификатором остаётся полный Wiegand-код.
+                await env.Processor.ProcessAsync(PositiveMeasurementWithWiegandPrefix, "10.0.0.1",
+                    CancellationToken.None);
+
+                List<string[]> events = env.EventsDb.ReadEventList();
+                Assert.Single(events);
+                Assert.Equal("80904", events[0][1]);
+                Assert.Equal("1A0000000000000000159E04", events[0][2]);
+                Assert.Equal(CardActions.Block, events[0][7]);
+            }
+        }
+
+        [Fact]
+        public async Task UnknownCard_PositiveMeasurement_CreatesPendingEvent()
+        {
+            using (var temp = new TempDirectory())
+            {
+                MeasurementEnvironment env = CreateEnvironment(temp);
+                int innerageCalls = 0;
+                env.Client.BlockedUserHandler = (block, address, hex, template, token) =>
+                {
+                    innerageCalls++;
+                    return Task.FromResult(true);
+                };
+
+                await env.Processor.ProcessAsync(PositiveMeasurementUnknownCard, "10.0.0.1",
+                    CancellationToken.None);
+
+                Assert.Equal(0, innerageCalls);
+                List<string[]> events = env.EventsDb.ReadEventList();
+                Assert.Single(events);
+                Assert.Equal("99999", events[0][1]);
+                Assert.Equal(CardActions.PendingHex("99999"), events[0][2]);
+                Assert.Equal(CardActions.Block, events[0][7]);
+                Assert.True(long.TryParse(events[0][8], out long measuredTicks) &&
+                            measuredTicks > 0);
+                Assert.Equal(measuredTicks,
+                    env.EventsDb.GetLastMeasurementTicks("99999"));
+            }
+        }
+
+        [Fact]
+        public async Task UnknownCard_ZeroMeasurement_CreatesPendingUnblockEvent()
+        {
+            using (var temp = new TempDirectory())
+            {
+                MeasurementEnvironment env = CreateEnvironment(temp);
+                int innerageCalls = 0;
+                env.Client.BlockedUserHandler = (block, address, hex, template, token) =>
+                {
+                    innerageCalls++;
+                    return Task.FromResult(true);
+                };
+
+                await env.Processor.ProcessAsync(ZeroMeasurementUnknownCard, "10.0.0.1",
+                    CancellationToken.None);
+
+                Assert.Equal(0, innerageCalls);
+                List<string[]> events = env.EventsDb.ReadEventList();
+                Assert.Single(events);
+                Assert.Equal("99999", events[0][1]);
+                Assert.Equal(CardActions.PendingHex("99999"), events[0][2]);
+                Assert.Equal(CardActions.Unblock, events[0][7]);
             }
         }
 
@@ -189,6 +282,55 @@ namespace AlcoBarrier.Tests
         }
 
         [Fact]
+        public async Task KnownClockOffsets_NormalizeMeasurementTimeAcrossDevices()
+        {
+            using (var temp = new TempDirectory())
+            {
+                var clockOffsets = new DeviceClockRegistry();
+                clockOffsets.SetOffset("10.0.0.1", TimeSpan.FromMinutes(5));
+                clockOffsets.SetOffset("10.0.0.2", TimeSpan.FromMinutes(-5));
+                MeasurementEnvironment env = CreateEnvironment(temp, clockOffsets);
+                var calls = new List<bool>();
+                env.Client.BlockedUserHandler = (block, address, hex, template, token) =>
+                {
+                    calls.Add(block);
+                    return Task.FromResult(true);
+                };
+
+                // На устройстве 1 часы спешат на 5 минут, на устройстве 2 отстают на 5.
+                // Сырое время zero меньше положительного, но после нормализации — больше.
+                await env.Processor.ProcessAsync(PositiveMeasurementWithCard, "10.0.0.1",
+                    CancellationToken.None);
+                await env.Processor.ProcessAsync(ZeroMeasurementEarlierClock, "10.0.0.2",
+                    CancellationToken.None);
+
+                Assert.Equal(new[] { true, false }, calls);
+            }
+        }
+
+        [Fact]
+        public async Task UnknownClockOffset_OrdersByReceiveTime()
+        {
+            using (var temp = new TempDirectory())
+            {
+                MeasurementEnvironment env = CreateEnvironment(temp, new DeviceClockRegistry());
+                var calls = new List<bool>();
+                env.Client.BlockedUserHandler = (block, address, hex, template, token) =>
+                {
+                    calls.Add(block);
+                    return Task.FromResult(true);
+                };
+
+                await env.Processor.ProcessAsync(ZeroMeasurementWithCard, "10.0.0.1",
+                    CancellationToken.None);
+                await env.Processor.ProcessAsync(PositiveMeasurementWithCard, "10.0.0.1",
+                    CancellationToken.None);
+
+                Assert.Equal(new[] { false, true }, calls);
+            }
+        }
+
+        [Fact]
         public async Task ZeroMeasurement_CancelsPendingEventsAndUnblocksCard()
         {
             using (var temp = new TempDirectory())
@@ -225,7 +367,8 @@ namespace AlcoBarrier.Tests
             Assert.False(MeasurementProcessor.IsPositiveMeasurement("мусор"));
         }
 
-        private static MeasurementEnvironment CreateEnvironment(TempDirectory temp)
+        private static MeasurementEnvironment CreateEnvironment(TempDirectory temp,
+            DeviceClockRegistry clockOffsets = null)
         {
             var employees = new EmloeyesDB("employees") { Path = temp.Path };
             employees.CreateDB();
@@ -248,7 +391,14 @@ namespace AlcoBarrier.Tests
             var myJson = new MyJson(temp.Path);
             var eventQueue = new EventQueue(eventsDb);
             var client = new FakeInnerageClient();
-            var processor = new MeasurementProcessor(myJson, logUsersStore, employees, client, eventQueue);
+            if (clockOffsets == null)
+            {
+                clockOffsets = new DeviceClockRegistry();
+                clockOffsets.SetOffset("10.0.0.1", TimeSpan.Zero);
+            }
+
+            var processor = new MeasurementProcessor(myJson, logUsersStore, employees, client,
+                eventQueue, clockOffsets: clockOffsets);
 
             return new MeasurementEnvironment(employees, eventsDb, logUsersStore, eventQueue,
                 client, processor);

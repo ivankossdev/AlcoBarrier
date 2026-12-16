@@ -98,25 +98,26 @@ namespace AlcoBarrier
         /// </summary>
         public string GetNameCard(string code)
         {
-            string[] row = FindCardRow(code);
+            string[] row = FindCardRow(code, true);
             return row?[4];
         }
 
         /// <summary>
         /// Параметры карты для блокировки: [iduser, code, hex, CardTemplate].
         /// ИЗМЕНЕНО: поиск по хвосту hex (см. GetNameCard), CardNumberNumeric удалён.
-        /// При неоднозначном совпадении возвращает null (блокировка не выполняется).
+        /// При неоднозначном совпадении возвращает null; вызывающая сторона
+        /// откладывает операцию до появления однозначного сопоставления.
         /// </summary>
-        public string[] GetUserParam(string code)
+        public string[] GetUserParam(string code, bool logAmbiguity = true)
         {
-            string[] row = FindCardRow(code);
+            string[] row = FindCardRow(code, logAmbiguity);
             if (row == null)
                 return null;
 
             return new[] { row[0], row[1], row[2], row[3] };
         }
 
-        private string[] FindCardRow(string code)
+        private string[] FindCardRow(string code, bool logAmbiguity)
         {
             string suffix = ToHexSuffix(code);
 
@@ -128,17 +129,18 @@ namespace AlcoBarrier
                     ("@suffix", suffix));
 
                 if (byHex.Count > 0)
-                    return ResolveAmbiguity(byHex, code);
+                    return ResolveAmbiguity(byHex, code, logAmbiguity);
             }
 
             List<string[]> exact = ReadListArray(
                 "SELECT iduser, code, hex, CardTemplate, name FROM employees WHERE code = @code",
                 ("@code", code));
 
-            return ResolveAmbiguity(exact, code);
+            return ResolveAmbiguity(exact, code, logAmbiguity);
         }
 
-        private static string[] ResolveAmbiguity(List<string[]> rows, string code)
+        private static string[] ResolveAmbiguity(List<string[]> rows, string code,
+            bool logAmbiguity)
         {
             if (rows == null || rows.Count == 0)
                 return null;
@@ -156,8 +158,12 @@ namespace AlcoBarrier
             if (seen.Count == 1)
                 return rows[0];
 
-            Logger.Warning($"Карта {code} неоднозначна: подходят {seen.Count} карт " +
-                           $"({string.Join(", ", hexes)}); блокировка пропущена");
+            if (logAmbiguity)
+            {
+                Logger.Warning($"Карта {code} неоднозначна: подходят {seen.Count} карт " +
+                               $"({string.Join(", ", hexes)}); действие по карте не выполнено");
+            }
+
             return null;
         }
 
