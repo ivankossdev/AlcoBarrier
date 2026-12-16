@@ -34,7 +34,7 @@ namespace AlcoBarrier
             Write("CREATE UNIQUE INDEX IF NOT EXISTS ux_events_hex ON events(hex);");
 
             Write("CREATE TABLE IF NOT EXISTS card_measurement_state " +
-                  "(code TEXT NOT NULL PRIMARY KEY, last_ticks INTEGER NOT NULL);");
+                  "(code TEXT NOT NULL COLLATE NOCASE PRIMARY KEY, last_ticks INTEGER NOT NULL);");
 
             return $"База данных {NameDataBase} создана \n";
         }
