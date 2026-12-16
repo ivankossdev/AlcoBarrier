@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Globalization;
 using System.Text.Json.Nodes;
 using System.Threading;
@@ -220,6 +220,8 @@ namespace AlcoBarrier
             if (failed)
             {
                 _consecutiveFailures++;
+                _healthOnlineReported = false;
+                _health?.Invoke(false, _consecutiveFailures);
                 if (!_catchUpFailureLogged)
                 {
                     _catchUpFailureLogged = true;

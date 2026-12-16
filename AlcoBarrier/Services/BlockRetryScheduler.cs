@@ -19,6 +19,7 @@ namespace AlcoBarrier
         private readonly EmloeyesDB _employeesDb;
         private readonly IInnerageClient _innerageClient;
         private readonly EventQueue _eventQueue;
+        private readonly CardOperationLock _cardLocks;
         private readonly Timer _timer;
         private readonly Dictionary<string, BlockRetryState> _retries =
             new Dictionary<string, BlockRetryState>();
@@ -27,11 +28,12 @@ namespace AlcoBarrier
         private CancellationToken _token;
 
         internal BlockRetryScheduler(EmloeyesDB employeesDb, IInnerageClient innerageClient,
-            EventQueue eventQueue)
+            EventQueue eventQueue, CardOperationLock cardLocks = null)
         {
             _employeesDb = employeesDb ?? throw new ArgumentNullException(nameof(employeesDb));
             _innerageClient = innerageClient ?? throw new ArgumentNullException(nameof(innerageClient));
             _eventQueue = eventQueue ?? throw new ArgumentNullException(nameof(eventQueue));
+            _cardLocks = cardLocks ?? new CardOperationLock();
             _timer = new Timer(OnTimer, null, Timeout.Infinite, Timeout.Infinite);
         }
 
@@ -76,55 +78,103 @@ namespace AlcoBarrier
             // ИЗМЕНЕНО (пункт 5): чтение списка событий — в пуле потоков.
             List<string[]> scheduledEvents = await _eventQueue.ReadAllAsync(token);
 
-            foreach (string[] s in scheduledEvents)
+            foreach (string[] snapshot in scheduledEvents)
             {
                 if (token.IsCancellationRequested) return;
 
-                aliveIds.Add(s[0]);
+                aliveIds.Add(snapshot[0]);
 
                 // ИЗМЕНЕНО (P1): битая blockdate больше не обрывает весь проход таймера.
                 // Такая запись нерабочая: фиксируем в логе и удаляем, остальные события
                 // продолжают обрабатываться.
-                if (!DateTime.TryParse(s[6], CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime blockTime))
+                if (!DateTime.TryParse(snapshot[6], CultureInfo.InvariantCulture,
+                        DateTimeStyles.None, out DateTime blockTime))
                 {
-                    Logger.Error($"events: некорректная blockdate '{s[6]}' у события id={s[0]}, запись удалена");
-                    await _eventQueue.DeleteAsync(s[0], token);
-                    _retries.Remove(s[0]);
+                    Logger.Error($"events: некорректная blockdate '{snapshot[6]}' у события id={snapshot[0]}, запись удалена");
+                    await _eventQueue.DeleteAsync(snapshot[0], token);
+                    _retries.Remove(snapshot[0]);
                     continue;
                 }
 
                 if (blockTime >= now) continue;
 
                 // ИЗМЕНЕНО (пункт 2): запись из events удаляется только после того,
-                // как Innerage подтвердил блокировку. Раньше DeleteString вызывался
+                // как Innerage подтвердил операцию. Раньше DeleteString вызывался
                 // безусловно, и при недоступном Innerage задача терялась навсегда.
-                if (!IsBlockAttemptDue(s[0], now)) continue;
+                if (!IsBlockAttemptDue(snapshot[0], now)) continue;
 
-                // ДОБАВЛЕНО: events хранит снимок карты на момент замера. Если сотрудника
-                // или карту уже удалили/изменили в Innerage, старая команда возвращает 500
-                // (например, Address=U7 больше не существует). Перед блокировкой
-                // перечитываем актуальные данные по коду карты.
-                string[] fresh = await Task.Run(() => _employeesDb.GetUserParam(s[1]), token);
-                if (fresh == null)
+                using (await _cardLocks.AcquireAsync(snapshot[1], token))
                 {
-                    Logger.Warning($"events: карта {s[1]} отсутствует в employees, " +
-                                   $"блокировка события id={s[0]} невозможна — запись удалена");
-                    await _eventQueue.DeleteAsync(s[0], token);
-                    _retries.Remove(s[0]);
-                    continue;
-                }
+                    // Пока ждали блокировку карты, обработка нового замера могла
+                    // удалить или заменить это событие. Перечитываем его.
+                    string[] s = await _eventQueue.GetEventAsync(snapshot[0], token);
+                    if (s == null)
+                        continue;
 
-                if (await _innerageClient.BlockedUser(true,
-                        fresh[0], fresh[2], fresh[3], token))
-                {
-                    // ИЗМЕНЕНО (пункт 5): удаление — тоже вне UI-потока и под семафором.
-                    await _eventQueue.DeleteAsync(s[0], token);
-                    _retries.Remove(s[0]);
-                }
-                else
-                {
-                    // Событие остаётся в events и будет повторено с нарастающей паузой.
-                    ScheduleBlockRetry(s[0]);
+                    if (!DateTime.TryParse(s[6], CultureInfo.InvariantCulture,
+                            DateTimeStyles.None, out blockTime))
+                    {
+                        Logger.Error($"events: некорректная blockdate '{s[6]}' у события id={s[0]}, запись удалена");
+                        await _eventQueue.DeleteAsync(s[0], token);
+                        _retries.Remove(s[0]);
+                        continue;
+                    }
+
+                    if (blockTime >= now) continue;
+                    if (!IsBlockAttemptDue(s[0], now)) continue;
+
+                    string operation = s.Length > 7 && !string.IsNullOrEmpty(s[7])
+                        ? s[7]
+                        : CardActions.Block;
+                    bool isBlock = !string.Equals(operation, CardActions.Unblock,
+                        StringComparison.OrdinalIgnoreCase);
+
+                    long measuredTicks = 0;
+                    if (s.Length > 8)
+                    {
+                        long.TryParse(s[8], NumberStyles.Integer, CultureInfo.InvariantCulture,
+                            out measuredTicks);
+                    }
+
+                    if (measuredTicks > 0)
+                    {
+                        long lastTicks = await _eventQueue.GetLastMeasurementTicksAsync(s[1], token);
+                        if (lastTicks > measuredTicks)
+                        {
+                            Logger.Info($"events: событие id={s[0]} устарело — у карты есть " +
+                                        "более новый обработанный замер, запись удалена");
+                            await _eventQueue.DeleteAsync(s[0], token);
+                            _retries.Remove(s[0]);
+                            continue;
+                        }
+                    }
+
+                    // ДОБАВЛЕНО: events хранит снимок карты на момент замера. Если сотрудника
+                    // или карту уже удалили/изменили в Innerage, старая команда возвращает 500
+                    // (например, Address=U7 больше не существует). Перед операцией
+                    // перечитываем актуальные данные по коду карты.
+                    string[] fresh = await Task.Run(() => _employeesDb.GetUserParam(s[1]), token);
+                    if (fresh == null)
+                    {
+                        Logger.Warning($"events: карта {s[1]} отсутствует в employees, " +
+                                       $"операция по событию id={s[0]} невозможна — запись удалена");
+                        await _eventQueue.DeleteAsync(s[0], token);
+                        _retries.Remove(s[0]);
+                        continue;
+                    }
+
+                    if (await _innerageClient.BlockedUser(isBlock,
+                            fresh[0], fresh[2], fresh[3], token))
+                    {
+                        // ИЗМЕНЕНО (пункт 5): удаление — тоже вне UI-потока и под семафором.
+                        await _eventQueue.DeleteAsync(s[0], token);
+                        _retries.Remove(s[0]);
+                    }
+                    else
+                    {
+                        // Событие остаётся в events и будет повторено с нарастающей паузой.
+                        ScheduleBlockRetry(s[0], isBlock);
+                    }
                 }
             }
 
@@ -144,7 +194,7 @@ namespace AlcoBarrier
             return !_retries.TryGetValue(id, out BlockRetryState state) || state.NextAttempt <= now;
         }
 
-        private void ScheduleBlockRetry(string id)
+        private void ScheduleBlockRetry(string id, bool isBlock)
         {
             if (!_retries.TryGetValue(id, out BlockRetryState state))
             {
@@ -161,7 +211,8 @@ namespace AlcoBarrier
 
             if (state.Failures == 1)
             {
-                Logger.Warning($"Innerage: блокировка события id={id} не выполнена, событие оставлено в events, " +
+                string actionName = isBlock ? "блокировка" : "разблокировка";
+                Logger.Warning($"Innerage: {actionName} события id={id} не выполнена, событие оставлено в events, " +
                                $"повтор через {delaySeconds} с");
             }
         }

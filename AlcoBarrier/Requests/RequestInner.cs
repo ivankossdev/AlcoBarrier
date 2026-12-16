@@ -252,7 +252,7 @@ namespace AlcoBarrier
                 {
                     Logger.Warning($"BlockedUser block={block}, address={userAddress}: " +
                                    "не удалось перечитать карту для проверки");
-                    return true;
+                    return false;
                 }
 
                 if (!InnerageXmlParser.TryGetCardSnapshot(verifyBody, cardHex,
@@ -279,8 +279,10 @@ namespace AlcoBarrier
                     return false;
                 }
 
-                if (!string.IsNullOrEmpty(beforeSignature) &&
-                    !string.Equals(beforeSignature, afterSignature, StringComparison.Ordinal))
+                bool cardFieldsChanged = !string.IsNullOrEmpty(beforeSignature) &&
+                                         !string.Equals(beforeSignature, afterSignature,
+                                             StringComparison.Ordinal);
+                if (cardFieldsChanged)
                 {
                     Logger.Error($"BlockedUser block={block}, address={userAddress}: " +
                                  "после обновления изменились поля карты " +
@@ -296,6 +298,9 @@ namespace AlcoBarrier
                                  $"(до: {othersBefore}; после: {othersAfter})");
                     return false;
                 }
+
+                if (cardFieldsChanged)
+                    return false;
 
                 Logger.Info($"BlockedUser block={block}, address={userAddress}: State={afterState}");
                 return true;

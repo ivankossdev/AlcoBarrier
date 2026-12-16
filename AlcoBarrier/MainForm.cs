@@ -484,6 +484,7 @@ namespace AlcoBarrier
         {
             SettingsApplyResult result = _host.ApplySettings(!_exitRequested);
             _gridRowsLimit = result.GridRowsLimit;
+            TrimGridRows();
 
             if (!string.IsNullOrEmpty(result.ChangedDataPath))
             {

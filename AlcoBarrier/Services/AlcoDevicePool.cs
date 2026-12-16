@@ -51,6 +51,18 @@ namespace AlcoBarrier
 
             foreach (AlcoDeviceContext context in devices)
             {
+                // Защита от повторного запуска: если опрос уже идёт, старый цикл
+                // нужно остановить, иначе появятся два параллельных опроса устройства.
+                try
+                {
+                    context.Cts?.Cancel();
+                    context.Cts?.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Алкотестер {context.IpAddress}: ошибка остановки опроса: {ex.Message}");
+                }
+
                 context.Cts = CancellationTokenSource.CreateLinkedTokenSource(token);
 
                 var polling = new AlcoPollingService(

@@ -87,6 +87,84 @@ namespace AlcoBarrier.Tests
         }
 
         [Fact]
+        public async Task ProcessDueEvents_UnblockEventUnblocksCard()
+        {
+            using (var temp = new TempDirectory())
+            {
+                EmloeyesDB employees = CreateEmployeesDb(temp);
+                var eventsDb = new EventsDB("events") { Path = temp.Path };
+                eventsDb.CreateDB();
+                long measuredTicks = DateTime.Now.Ticks;
+                eventsDb.CommitCardAction(
+                    new[] { "U1", "40452", "1A0000000000000000159E04", "tpl1" },
+                    measuredTicks,
+                    CardActions.Unblock,
+                    DateTime.Now.AddMinutes(-1));
+
+                bool? blocked = null;
+                var client = new FakeInnerageClient
+                {
+                    BlockedUserHandler = (block, address, hex, template, token) =>
+                    {
+                        blocked = block;
+                        return Task.FromResult(true);
+                    }
+                };
+
+                using (var scheduler = new BlockRetryScheduler(employees, client,
+                           new EventQueue(eventsDb)))
+                {
+                    await scheduler.ProcessDueEventsAsync(CancellationToken.None);
+                }
+
+                Assert.NotNull(blocked);
+                Assert.False(blocked.Value);
+                Assert.Empty(eventsDb.ReadEventList());
+            }
+        }
+
+        [Fact]
+        public async Task ProcessDueEvents_StaleEventIsDeletedWithoutCallingInnerage()
+        {
+            using (var temp = new TempDirectory())
+            {
+                EmloeyesDB employees = CreateEmployeesDb(temp);
+                var eventsDb = new EventsDB("events") { Path = temp.Path };
+                eventsDb.CreateDB();
+                long oldTicks = DateTime.Now.AddMinutes(-5).Ticks;
+                long newTicks = DateTime.Now.Ticks;
+                eventsDb.CommitCardAction(
+                    new[] { "U1", "40452", "1A0000000000000000159E04", "tpl1" },
+                    oldTicks,
+                    CardActions.Block,
+                    DateTime.Now.AddMinutes(-1));
+
+                ExecuteSql(temp, "UPDATE card_measurement_state SET last_ticks = " +
+                                 newTicks.ToString(System.Globalization.CultureInfo.InvariantCulture) +
+                                 " WHERE code = '40452';");
+
+                int calls = 0;
+                var client = new FakeInnerageClient
+                {
+                    BlockedUserHandler = (block, address, hex, template, token) =>
+                    {
+                        calls++;
+                        return Task.FromResult(true);
+                    }
+                };
+
+                using (var scheduler = new BlockRetryScheduler(employees, client,
+                           new EventQueue(eventsDb)))
+                {
+                    await scheduler.ProcessDueEventsAsync(CancellationToken.None);
+                }
+
+                Assert.Equal(0, calls);
+                Assert.Empty(eventsDb.ReadEventList());
+            }
+        }
+
+        [Fact]
         public async Task ProcessDueEvents_InvalidBlockDateDeletesEvent()
         {
             using (var temp = new TempDirectory())
@@ -119,6 +197,21 @@ namespace AlcoBarrier.Tests
                 }
 
                 Assert.Empty(eventsDb.ReadEventList());
+            }
+        }
+
+        private static void ExecuteSql(TempDirectory temp, string sql)
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            using (var connection = new Microsoft.Data.Sqlite.SqliteConnection(
+                       $"Data Source={temp.Path}\\events.db;Default Timeout=5"))
+            {
+                connection.Open();
+                using (var command = connection.CreateCommand())
+                {
+                    command.CommandText = sql;
+                    command.ExecuteNonQuery();
+                }
             }
         }
 
