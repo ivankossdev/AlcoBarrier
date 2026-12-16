@@ -488,10 +488,7 @@ namespace AlcoBarrier
                     }
 
                     if (!seenCardNumbers.Add(cardNumber))
-                    {
                         duplicateCards++;
-                        continue;
-                    }
 
                     cards.Add(new EmployeeCard
                     {
@@ -518,7 +515,7 @@ namespace AlcoBarrier
                 if (cardsWithoutNumber > 0)
                     notes.Add($"карт без номера: {cardsWithoutNumber}");
                 if (duplicateCards > 0)
-                    notes.Add($"дублей номера карты: {duplicateCards}");
+                    notes.Add($"дублирующихся номеров карты: {duplicateCards} (сохранены все для проверки неоднозначности)");
 
                 if (notes.Count > 0)
                     result.Warning = string.Join(", ", notes) + $"; пользователей в ответе: {usersSeen}";

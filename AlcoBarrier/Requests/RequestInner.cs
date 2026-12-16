@@ -109,6 +109,7 @@ namespace AlcoBarrier
             // 25 пользователей/33 карты из 1262 пользователей. Теперь идём по
             // NextPageUrl, пока он есть, и объединяем карты со всех страниц.
             var allCards = new List<EmployeeCard>();
+            var warnings = new List<string>();
             string url = $"http://{IpAddress}/restApi/v2/User/User?FullObject=True&PageSize=1000";
             int page = 0;
 
@@ -157,6 +158,9 @@ namespace AlcoBarrier
                         break;
                     }
 
+                    if (!string.IsNullOrEmpty(pageResult.Warning))
+                        warnings.Add($"страница {page}: {pageResult.Warning}");
+
                     if (pageResult.Cards != null)
                         allCards.AddRange(pageResult.Cards);
 
@@ -184,7 +188,8 @@ namespace AlcoBarrier
             {
                 XmlParsed = true,
                 StructureFound = true,
-                Cards = allCards
+                Cards = allCards,
+                Warning = warnings.Count == 0 ? null : string.Join("; ", warnings)
             };
         }
 

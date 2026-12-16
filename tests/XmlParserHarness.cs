@@ -166,9 +166,10 @@ internal static class XmlParserHarness
             "<Users><Rows><User><Name>A</Name><Address>U1</Address><Cards><Card><Name>1111</Name></Card></Cards></User>" +
             "<User><Name>B</Name><Address>U2</Address><Cards><Card><Name>1111</Name></Card></Cards></User></Rows></Users>";
         UsersParseResult duplicatesResult = Parse(duplicates);
-        Check("10. дубль номера карты: одна запись + предупреждение",
-            duplicatesResult.Cards.Count == 1 && !string.IsNullOrEmpty(duplicatesResult.Warning) &&
-            duplicatesResult.Warning.Contains("дубл"),
+        Check("10. дубль номера карты: обе записи сохранены + предупреждение",
+            duplicatesResult.Cards.Count == 2 && !string.IsNullOrEmpty(duplicatesResult.Warning) &&
+            duplicatesResult.Warning.Contains("дубл") &&
+            duplicatesResult.Warning.Contains("сохранены все"),
             Describe(duplicatesResult));
 
         const string xxe =
