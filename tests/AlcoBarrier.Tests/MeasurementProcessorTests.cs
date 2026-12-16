@@ -74,6 +74,57 @@ namespace AlcoBarrier.Tests
                 Assert.Single(events);
                 Assert.Equal("40452", events[0][1]);
                 Assert.Equal("1A0000000000000000159E04", events[0][2]);
+                Assert.Equal(CardActions.Block, events[0][7]);
+                Assert.True(long.TryParse(events[0][8], out long measuredTicks) && measuredTicks > 0);
+            }
+        }
+
+        [Fact]
+        public async Task ZeroMeasurement_WhenUnblockFails_ReplacesPendingBlockWithUnblockEvent()
+        {
+            using (var temp = new TempDirectory())
+            {
+                MeasurementEnvironment env = CreateEnvironment(temp);
+                var calls = new List<bool>();
+                env.Client.BlockedUserHandler = (block, address, hex, template, token) =>
+                {
+                    calls.Add(block);
+                    return Task.FromResult(false);
+                };
+
+                await env.Processor.ProcessAsync(PositiveMeasurementWithCard, "10.0.0.1",
+                    CancellationToken.None);
+                await env.Processor.ProcessAsync(ZeroMeasurementWithCard, "10.0.0.1",
+                    CancellationToken.None);
+
+                Assert.Equal(new[] { true, false }, calls);
+                List<string[]> events = env.EventsDb.ReadEventList();
+                Assert.Single(events);
+                Assert.Equal(CardActions.Unblock, events[0][7]);
+                Assert.True(long.TryParse(events[0][8], out long measuredTicks) && measuredTicks > 0);
+            }
+        }
+
+        [Fact]
+        public async Task OlderMeasurement_AfterNewerZero_DoesNotBlockCard()
+        {
+            using (var temp = new TempDirectory())
+            {
+                MeasurementEnvironment env = CreateEnvironment(temp);
+                var calls = new List<bool>();
+                env.Client.BlockedUserHandler = (block, address, hex, template, token) =>
+                {
+                    calls.Add(block);
+                    return Task.FromResult(true);
+                };
+
+                await env.Processor.ProcessAsync(ZeroMeasurementWithCard, "10.0.0.1",
+                    CancellationToken.None);
+                await env.Processor.ProcessAsync(PositiveMeasurementWithCard, "10.0.0.1",
+                    CancellationToken.None);
+
+                Assert.Single(calls);
+                Assert.False(calls[0]);
             }
         }
 

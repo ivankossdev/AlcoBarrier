@@ -50,6 +50,7 @@ namespace AlcoBarrier
         private readonly DeviceHealthMonitor _deviceHealthMonitor;
         private readonly AlcoDevicePool _alcoDevicePool;
         private readonly ClockSyncService _clockSyncService;
+        private readonly CardOperationLock _cardLocks = new CardOperationLock();
         private bool _started;
         private bool _shutdown;
 
@@ -92,11 +93,12 @@ namespace AlcoBarrier
 
             _eventQueue = new EventQueue(_eventsDb);
             _measurementProcessor = new MeasurementProcessor(_myJson, _logUsersStore, _employeesDb,
-                _innerageClient, _eventQueue);
+                _innerageClient, _eventQueue, _cardLocks);
             _measurementProcessor.MeasurementReceived += (sender, args) =>
                 MeasurementReceived?.Invoke(this, args);
 
-            _blockRetryScheduler = new BlockRetryScheduler(_employeesDb, _innerageClient, _eventQueue);
+            _blockRetryScheduler = new BlockRetryScheduler(_employeesDb, _innerageClient, _eventQueue,
+                _cardLocks);
 
             _deviceHealthMonitor = new DeviceHealthMonitor(_innerageClient);
             _deviceHealthMonitor.HealthChanged += (sender, args) =>

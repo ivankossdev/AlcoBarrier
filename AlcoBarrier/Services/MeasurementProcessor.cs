@@ -38,16 +38,28 @@ namespace AlcoBarrier
         private readonly EmloeyesDB _employeesDb;
         private readonly IInnerageClient _innerageClient;
         private readonly EventQueue _eventQueue;
+        private readonly CardOperationLock _cardLocks;
         private bool _cardNotReportedLogged;
 
+        private static readonly string[] MeasurementTimeFormats =
+        {
+            "yyyy-MM-dd HH:mm:ss",
+            "yyyy-MM-dd HH:mm:ss.FFFFFFF",
+            "yyyy-MM-dd HH:mm",
+            "yyyy-MM-dd H:mm:ss",
+            "yyyy-MM-dd H:mm"
+        };
+
         internal MeasurementProcessor(MyJson myJson, LogUsersStore logUsersStore,
-            EmloeyesDB employeesDb, IInnerageClient innerageClient, EventQueue eventQueue)
+            EmloeyesDB employeesDb, IInnerageClient innerageClient, EventQueue eventQueue,
+            CardOperationLock cardLocks = null)
         {
             _myJson = myJson ?? throw new ArgumentNullException(nameof(myJson));
             _logUsersStore = logUsersStore ?? throw new ArgumentNullException(nameof(logUsersStore));
             _employeesDb = employeesDb ?? throw new ArgumentNullException(nameof(employeesDb));
             _innerageClient = innerageClient ?? throw new ArgumentNullException(nameof(innerageClient));
             _eventQueue = eventQueue ?? throw new ArgumentNullException(nameof(eventQueue));
+            _cardLocks = cardLocks ?? new CardOperationLock();
         }
 
         /// <summary>
@@ -84,60 +96,12 @@ namespace AlcoBarrier
                 {
                     LogCardNotReported();
                 }
-                else if (IsPositiveMeasurement(rows[2]))
+                else
                 {
-                    string[] data = await Task.Run(() => _employeesDb.GetUserParam(rows[4]), token);
-                    if (data != null)
-                    {
-                        // ИЗМЕНЕНО: любой результат больше 0.00 блокирует карту сразу,
-                        // без ожидания blockdate.
-                        bool blocked = await _innerageClient.BlockedUser(true,
-                            data[0], data[2], data[3], token);
-
-                        if (blocked)
-                        {
-                            int removed = await _eventQueue.RemoveForCardAsync(data, token);
-                            if (removed > 0)
-                            {
-                                Logger.Info($"Мгновенная блокировка: у карты {data[2]} " +
-                                            $"удалено ожидающих событий: {removed}");
-                            }
-                        }
-                        else
-                        {
-                            // Не удалось заблокировать сразу — оставляем задачу таймеру
-                            // для повтора с backoff.
-                            await _eventQueue.AddAsync(data, token);
-                            Logger.Warning($"Мгновенная блокировка карты {data[2]} не удалась, " +
-                                           "задача оставлена для повтора");
-                        }
-                    }
-                    else
-                    {
-                        Logger.Warning($"Unknown card: {rows[4]} ({deviceIp}, positive, no block)");
-                    }
-                }
-                else if (IsZeroMeasurement(rows[2]))
-                {
-                    string[] data = await Task.Run(() => _employeesDb.GetUserParam(rows[4]), token);
-                    if (data != null)
-                    {
-                        // Замер 0.00: снимаем блокировку с карты текущего замера
-                        // и удаляем её ожидающие события, чтобы таймер не заблокировал снова.
-                        int removed = await _eventQueue.RemoveForCardAsync(data, token);
-                        if (removed > 0)
-                        {
-                            Logger.Info($"Замер 0.00: у карты {data[2]} удалено событий: {removed} " +
-                                        $"({deviceIp})");
-                        }
-
-                        await _innerageClient.BlockedUser(false,
-                            data[0], data[2], data[3], token);
-                    }
-                    else
-                    {
-                        Logger.Warning($"Unknown card: {rows[4]} ({deviceIp}, zero, no unblock)");
-                    }
+                    bool positive = IsPositiveMeasurement(rows[2]);
+                    bool zero = !positive && IsZeroMeasurement(rows[2]);
+                    if (positive || zero)
+                        await ProcessCardActionAsync(rows, deviceIp, positive, token);
                 }
             }
             else
@@ -145,6 +109,98 @@ namespace AlcoBarrier
                 // ДОБАВЛЕНО (P2.4): служебные события 9/10 — только строка в логе.
                 LogDeviceEvent(result);
             }
+        }
+
+        private async Task ProcessCardActionAsync(string[] rows, string deviceIp, bool positive,
+            CancellationToken token)
+        {
+            using (await _cardLocks.AcquireAsync(rows[4], token))
+            {
+                string[] data = await Task.Run(() => _employeesDb.GetUserParam(rows[4]), token);
+                if (data == null)
+                {
+                    Logger.Warning($"Unknown card: {rows[4]} ({deviceIp}, " +
+                                   (positive ? "positive, no block" : "zero, no unblock") + ")");
+                    return;
+                }
+
+                long measurementTicks = GetMeasurementTicks(rows[0], rows[1], rows[4], deviceIp);
+                long lastTicks = await _eventQueue.GetLastMeasurementTicksAsync(rows[4], token);
+                if (measurementTicks <= lastTicks)
+                {
+                    Logger.Info($"Карта {rows[4]} ({deviceIp}): замер {rows[0]} {rows[1]} " +
+                                "не новее уже обработанного, действие по карте пропущено");
+                    return;
+                }
+
+                if (positive)
+                {
+                    // ИЗМЕНЕНО: любой результат больше 0.00 блокирует карту сразу,
+                    // без ожидания blockdate.
+                    bool blocked = await _innerageClient.BlockedUser(true,
+                        data[0], data[2], data[3], token);
+
+                    if (blocked)
+                    {
+                        int removed = await _eventQueue.CommitCardActionAsync(data,
+                            measurementTicks, null, token);
+                        if (removed > 0)
+                        {
+                            Logger.Info($"Мгновенная блокировка: у карты {data[2]} " +
+                                        $"удалено ожидающих событий: {removed}");
+                        }
+                    }
+                    else
+                    {
+                        // Не удалось заблокировать сразу — оставляем задачу таймеру
+                        // для повтора с backoff. Новая задача заменяет старую.
+                        await _eventQueue.CommitCardActionAsync(data, measurementTicks,
+                            CardActions.Block, token);
+                        Logger.Warning($"Мгновенная блокировка карты {data[2]} не удалась, " +
+                                       "задача оставлена для повтора");
+                    }
+                }
+                else
+                {
+                    // Замер 0.00: снимаем блокировку и удаляем ожидающие события.
+                    // Если разблокировать сразу не удалось, сохраняем задачу на повтор.
+                    bool unblocked = await _innerageClient.BlockedUser(false,
+                        data[0], data[2], data[3], token);
+
+                    int removed = await _eventQueue.CommitCardActionAsync(data,
+                        measurementTicks, unblocked ? null : CardActions.Unblock, token);
+                    if (removed > 0)
+                    {
+                        Logger.Info($"Замер 0.00: у карты {data[2]} удалено событий: {removed} " +
+                                    $"({deviceIp})");
+                    }
+
+                    if (!unblocked)
+                    {
+                        Logger.Warning($"Замер 0.00: не удалось разблокировать карту {data[2]}, " +
+                                       "задача оставлена для повтора");
+                    }
+                }
+            }
+        }
+
+        private static long GetMeasurementTicks(string date, string time, string cardCode,
+            string deviceIp)
+        {
+            string text = (date ?? string.Empty) + " " + (time ?? string.Empty);
+            text = text.Trim();
+
+            if (DateTime.TryParseExact(text, MeasurementTimeFormats, CultureInfo.InvariantCulture,
+                    DateTimeStyles.None, out DateTime parsed) ||
+                DateTime.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None,
+                    out parsed))
+            {
+                return parsed.Ticks;
+            }
+
+            Logger.Warning($"Замер карты {cardCode} ({deviceIp}): не удалось разобрать дату/время " +
+                           $"'{text}', используется время получения");
+            return DateTime.Now.Ticks;
         }
 
         internal static bool IsZeroMeasurement(string formattedValue)

@@ -21,11 +21,6 @@ namespace AlcoBarrier
             _events = events ?? throw new ArgumentNullException(nameof(events));
         }
 
-        internal Task AddAsync(string[] data, CancellationToken token)
-        {
-            return RunAsync(() => _events.WriteEvent(data, DateTime.Now), token);
-        }
-
         internal Task<List<string[]>> ReadAllAsync(CancellationToken token)
         {
             return RunAsync(() => _events.ReadEventList(), token);
@@ -36,23 +31,22 @@ namespace AlcoBarrier
             return RunAsync(() => _events.DeleteString(id), token);
         }
 
-        internal Task<int> RemoveForCardAsync(string[] data, CancellationToken token)
+        internal Task<string[]> GetEventAsync(string id, CancellationToken token)
         {
-            return RunAsync(() =>
-            {
-                int removed = 0;
-                foreach (string[] row in _events.ReadEventList())
-                {
-                    if (string.Equals(row[1], data[1], StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(row[2], data[2], StringComparison.OrdinalIgnoreCase))
-                    {
-                        _events.DeleteString(row[0]);
-                        removed++;
-                    }
-                }
+            return RunAsync(() => _events.GetEventById(id), token);
+        }
 
-                return removed;
-            }, token);
+        internal Task<long> GetLastMeasurementTicksAsync(string code, CancellationToken token)
+        {
+            return RunAsync(() => _events.GetLastMeasurementTicks(code), token);
+        }
+
+        internal Task<int> CommitCardActionAsync(string[] data, long measuredTicks,
+            string pendingOperation, CancellationToken token)
+        {
+            return RunAsync(
+                () => _events.CommitCardAction(data, measuredTicks, pendingOperation),
+                token);
         }
 
         private async Task RunAsync(Action action, CancellationToken token)

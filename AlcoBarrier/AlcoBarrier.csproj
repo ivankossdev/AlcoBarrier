@@ -133,6 +133,8 @@
     <Compile Include="Logger.cs" />
     <Compile Include="Services\EmployeeSyncService.cs" />
     <Compile Include="Services\LogRetentionService.cs" />
+    <Compile Include="Services\CardActions.cs" />
+    <Compile Include="Services\CardOperationLock.cs" />
     <Compile Include="Services\EventQueue.cs" />
     <Compile Include="Services\MeasurementProcessor.cs" />
     <Compile Include="Services\BlockRetryScheduler.cs" />
