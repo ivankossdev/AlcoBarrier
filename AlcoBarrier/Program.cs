@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -45,7 +45,12 @@ namespace AlcoBarrier
 
             try
             {
-                Application.Run(new MainForm());
+                using (var host = new AppHost())
+                {
+                    var form = new MainForm(host);
+                    host.Start();
+                    Application.Run(form);
+                }
             }
             catch (Exception ex)
             {

@@ -119,11 +119,23 @@
     <Compile Include="DB\EventsDB.cs" />
     <Compile Include="DB\LogUsersDB.cs" />
     <Compile Include="DB\LogUsersStore.cs" />
+    <Compile Include="App\AppHost.cs" />
     <Compile Include="Autostart.cs" />
     <Compile Include="Logger.cs" />
+    <Compile Include="Services\EmployeeSyncService.cs" />
+    <Compile Include="Services\LogRetentionService.cs" />
+    <Compile Include="Services\EventQueue.cs" />
+    <Compile Include="Services\MeasurementProcessor.cs" />
+    <Compile Include="Services\BlockRetryScheduler.cs" />
+    <Compile Include="Services\AlcoDeviceContext.cs" />
+    <Compile Include="Services\DeviceHealthMonitor.cs" />
+    <Compile Include="Services\AlcoDevicePool.cs" />
+    <Compile Include="Services\ClockSyncService.cs" />
     <Compile Include="SettingsForm.cs">
       <SubType>Form</SubType>
     </Compile>
+    <Compile Include="Requests\IAlcoReader.cs" />
+    <Compile Include="Requests\IInnerageClient.cs" />
     <Compile Include="Requests\RequestAlcoReader.cs" />
     <Compile Include="Requests\AlcoPollingService.cs" />
     <Compile Include="Requests\AlcoMemory.cs" />

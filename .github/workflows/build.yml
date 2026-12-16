@@ -15,9 +15,12 @@ jobs:
       - name: Setup NuGet
         uses: NuGet/setup-nuget@v2
 
-      - name: Restore packages
-        run: nuget restore AlcoBarrier.sln
+      - name: Restore main packages
+        run: nuget restore AlcoBarrier\AlcoBarrier.csproj
+
+      - name: Run unit tests
+        run: dotnet test tests\AlcoBarrier.Tests\AlcoBarrier.Tests.csproj -c Debug --nologo
 
       - name: Build and run harness
         shell: powershell
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-xml-parser-tests.ps1
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tests\run-xml-parser-tests.ps1 -SkipBuild

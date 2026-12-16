@@ -1,4 +1,4 @@
-# Runs XML parser checks (harness scripts, no test project).
+# Runs the legacy harness checks. The xUnit test project is tests\AlcoBarrier.Tests.
 #
 # Steps:
 #   1. builds AlcoBarrier.csproj (Debug) if needed;

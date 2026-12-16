@@ -12,7 +12,9 @@
 
 | Компонент | Назначение |
 |---|---|
-| `MainForm` | Окно, опрос алкотестера, таймеры событий и синхронизации, журнал в таблице, трей |
+| `AppHost` | Composition root: создание инфраструктуры и сервисов, запуск/остановка, применение настроек |
+| `MainForm` | UI-оболочка: окно, таблица замеров, статусы, трей, дочерние формы |
+| `Services/*` | Сервисы без зависимостей от WinForms: синхронизация сотрудников, опрос устройств, обработка замеров и повторов, здоровье соединений, синхронизация часов, очистка логов |
 | `SettingsForm` | Диалог настроек (IP, ключи, блокировка, синхронизация, срок хранения логов, каталог данных, автозапуск, строки в таблице) |
 | `Requests/RequestAlcoReader` | HTTP-клиент алкотестера (`http://<ip>:443/cmd`, JSON-команды `getInf`, `getLogInf`, `getLog`) |
 | `Requests/RequestInner` | REST-клиент Innerage: `SystemInfo`, `User/User?FullObject=True`, `User/AddOrUpdate` |
@@ -313,13 +315,19 @@ msbuild AlcoBarrier.sln /t:Rebuild /p:Configuration=Debug
 
 ## Тесты
 
-Харнесс-скрипты (без отдельного тестового проекта):
+Юнит-тесты xUnit:
+
+```powershell
+dotnet test tests\AlcoBarrier.Tests\AlcoBarrier.Tests.csproj -c Debug
+```
+
+Дополнительные харнесс-проверки:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tests\run-xml-parser-tests.ps1
 ```
 
-Скрипт собирает проект, компилирует `tests\XmlParserHarness.cs` против
+Харнесс-скрипт собирает проект, компилирует `tests\XmlParserHarness.cs` против
 `bin\Debug\AlcoBarrier.exe` и проверяет:
 
 - разбор XML Innerage: безопасность (XXE, entity-бомбы), namespace/комментарии/пробелы,

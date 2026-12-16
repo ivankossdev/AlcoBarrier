@@ -1,0 +1,168 @@
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using Xunit;
+
+namespace AlcoBarrier.Tests
+{
+    public sealed class MeasurementProcessorTests
+    {
+        private const string PositiveMeasurementWithCard =
+            "{\"Records\":[{\"MemAddr\":101,\"Date\":\"2026-12-02\",\"Time\":\"10:00:00\"," +
+            "\"Code\":5,\"Result\":1.10,\"WiegandLSB\":40452}]}";
+
+        private const string ZeroMeasurementWithCard =
+            "{\"Records\":[{\"MemAddr\":102,\"Date\":\"2026-12-02\",\"Time\":\"10:05:00\"," +
+            "\"Code\":4,\"Result\":0.00,\"WiegandLSB\":40452}]}";
+
+        [Fact]
+        public async Task PositiveMeasurement_BlocksCardAndReportsRowBeforeLogWrite()
+        {
+            using (var temp = new TempDirectory())
+            {
+                MeasurementEnvironment env = CreateEnvironment(temp);
+                bool? blockedValue = null;
+                int rowsInLogWhenEventRaised = -1;
+                var received = new List<MeasurementReceivedEventArgs>();
+
+                env.Processor.MeasurementReceived += (sender, args) =>
+                {
+                    received.Add(args);
+                    rowsInLogWhenEventRaised = env.LogUsersStore.ReadRows().Count;
+                };
+                env.Client.BlockedUserHandler = (block, address, hex, template, token) =>
+                {
+                    blockedValue = block;
+                    return Task.FromResult(true);
+                };
+
+                await env.Processor.ProcessAsync(PositiveMeasurementWithCard, "10.0.0.1",
+                    CancellationToken.None);
+
+                Assert.Single(received);
+                Assert.Equal("10.0.0.1", received[0].DeviceIp);
+                Assert.Equal("1.10 мг/л", received[0].Promille);
+                Assert.NotNull(blockedValue);
+                Assert.True(blockedValue.Value);
+                Assert.Equal(0, rowsInLogWhenEventRaised);
+                Assert.Single(env.LogUsersStore.ReadRows());
+            }
+        }
+
+        [Fact]
+        public async Task PositiveMeasurement_WhenBlockFails_CreatesPendingEvent()
+        {
+            using (var temp = new TempDirectory())
+            {
+                MeasurementEnvironment env = CreateEnvironment(temp);
+                bool? blockedValue = null;
+                int calls = 0;
+
+                env.Client.BlockedUserHandler = (block, address, hex, template, token) =>
+                {
+                    blockedValue = block;
+                    calls++;
+                    return Task.FromResult(false);
+                };
+
+                await env.Processor.ProcessAsync(PositiveMeasurementWithCard, "10.0.0.1",
+                    CancellationToken.None);
+
+                Assert.Equal(1, calls);
+                Assert.True(blockedValue.Value);
+                List<string[]> events = env.EventsDb.ReadEventList();
+                Assert.Single(events);
+                Assert.Equal("40452", events[0][1]);
+                Assert.Equal("1A0000000000000000159E04", events[0][2]);
+            }
+        }
+
+        [Fact]
+        public async Task ZeroMeasurement_CancelsPendingEventsAndUnblocksCard()
+        {
+            using (var temp = new TempDirectory())
+            {
+                MeasurementEnvironment env = CreateEnvironment(temp);
+                bool? blockedValue = null;
+
+                env.EventsDb.WriteEvent(
+                    new[] { "U1", "40452", "1A0000000000000000159E04", "tpl1" },
+                    System.DateTime.Now.AddMinutes(-1));
+                env.Client.BlockedUserHandler = (block, address, hex, template, token) =>
+                {
+                    blockedValue = block;
+                    return Task.FromResult(true);
+                };
+
+                await env.Processor.ProcessAsync(ZeroMeasurementWithCard, "10.0.0.1",
+                    CancellationToken.None);
+
+                Assert.NotNull(blockedValue);
+                Assert.False(blockedValue.Value);
+                Assert.Empty(env.EventsDb.ReadEventList());
+                Assert.Single(env.LogUsersStore.ReadRows());
+            }
+        }
+
+        [Fact]
+        public void IsPositiveAndIsZero_ClassifyFormattedValues()
+        {
+            Assert.True(MeasurementProcessor.IsZeroMeasurement("0.00 мг/л"));
+            Assert.False(MeasurementProcessor.IsPositiveMeasurement("0.00 мг/л"));
+            Assert.True(MeasurementProcessor.IsPositiveMeasurement("1,10 мг/л"));
+            Assert.False(MeasurementProcessor.IsZeroMeasurement("1.10 мг/л"));
+            Assert.False(MeasurementProcessor.IsPositiveMeasurement("мусор"));
+        }
+
+        private static MeasurementEnvironment CreateEnvironment(TempDirectory temp)
+        {
+            var employees = new EmloeyesDB("employees") { Path = temp.Path };
+            employees.CreateDB();
+            employees.ReplaceAll(new[]
+            {
+                new EmployeeCard
+                {
+                    UserName = "Иван",
+                    UserAddress = "U1",
+                    CardNumber = "40452",
+                    CardData = "1A0000000000000000159E04",
+                    CardId = "1",
+                    CardTemplate = "tpl1"
+                }
+            });
+
+            var eventsDb = new EventsDB("events") { Path = temp.Path };
+            eventsDb.CreateDB();
+            var logUsersStore = new LogUsersStore(temp.Path, "10.0.0.1");
+            var myJson = new MyJson(temp.Path);
+            var eventQueue = new EventQueue(eventsDb);
+            var client = new FakeInnerageClient();
+            var processor = new MeasurementProcessor(myJson, logUsersStore, employees, client, eventQueue);
+
+            return new MeasurementEnvironment(employees, eventsDb, logUsersStore, eventQueue,
+                client, processor);
+        }
+
+        private sealed class MeasurementEnvironment
+        {
+            public MeasurementEnvironment(EmloeyesDB employees, EventsDB eventsDb,
+                LogUsersStore logUsersStore, EventQueue eventQueue, FakeInnerageClient client,
+                MeasurementProcessor processor)
+            {
+                Employees = employees;
+                EventsDb = eventsDb;
+                LogUsersStore = logUsersStore;
+                EventQueue = eventQueue;
+                Client = client;
+                Processor = processor;
+            }
+
+            public EmloeyesDB Employees { get; }
+            public EventsDB EventsDb { get; }
+            public LogUsersStore LogUsersStore { get; }
+            public EventQueue EventQueue { get; }
+            public FakeInnerageClient Client { get; }
+            public MeasurementProcessor Processor { get; }
+        }
+    }
+}
