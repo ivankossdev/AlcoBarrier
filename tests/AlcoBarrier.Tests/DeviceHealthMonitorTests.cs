@@ -116,6 +116,30 @@ namespace AlcoBarrier.Tests
         }
 
         [Fact]
+        public void InnerageRecovered_RaisedOnlyOnOfflineToOnlineTransition()
+        {
+            int recovered = 0;
+            using (var monitor = new DeviceHealthMonitor(new FakeInnerageClient()))
+            {
+                monitor.InnerageRecovered += (sender, args) => recovered++;
+
+                monitor.UpdateInnerageHealth(true, null);
+                Assert.Equal(0, recovered);
+
+                monitor.UpdateInnerageHealth(false, "one");
+                monitor.UpdateInnerageHealth(false, "two");
+                monitor.UpdateInnerageHealth(false, "three");
+                Assert.Equal(0, recovered);
+
+                monitor.UpdateInnerageHealth(true, null);
+                Assert.Equal(1, recovered);
+
+                monitor.UpdateInnerageHealth(true, null);
+                Assert.Equal(1, recovered);
+            }
+        }
+
+        [Fact]
         public async Task CheckInnerage_BecomesOfflineAfterThreeFailuresAndRecovers()
         {
             var client = new FakeInnerageClient

@@ -87,6 +87,144 @@ namespace AlcoBarrier.Tests
         }
 
         [Fact]
+        public async Task OnInnerageRecovered_WakesInnerageFailuresImmediately()
+        {
+            using (var temp = new TempDirectory())
+            {
+                EmloeyesDB employees = CreateEmployeesDb(temp);
+                var eventsDb = new EventsDB("events") { Path = temp.Path };
+                eventsDb.CreateDB();
+                eventsDb.WriteEvent(
+                    new[] { "U1", "40452", "1A0000000000000000159E04", "tpl1" },
+                    DateTime.Now.AddMinutes(-1));
+
+                int calls = 0;
+                var client = new FakeInnerageClient
+                {
+                    BlockedUserHandler = (block, address, hex, template, token) =>
+                    {
+                        calls++;
+                        return Task.FromResult(false);
+                    }
+                };
+
+                using (var scheduler = new BlockRetryScheduler(employees, client,
+                           new EventQueue(eventsDb)))
+                {
+                    await scheduler.ProcessDueEventsAsync(CancellationToken.None);
+                    scheduler.OnInnerageRecovered();
+                    await scheduler.ProcessDueEventsAsync(CancellationToken.None);
+                }
+
+                Assert.Equal(2, calls);
+                Assert.Single(eventsDb.ReadEventList());
+            }
+        }
+
+        [Fact]
+        public async Task OnInnerageRecovered_DoesNotWakeCardMappingWait()
+        {
+            using (var temp = new TempDirectory())
+            {
+                EmloeyesDB employees = CreateEmployeesDb(temp);
+                var eventsDb = new EventsDB("events") { Path = temp.Path };
+                eventsDb.CreateDB();
+                eventsDb.CommitCardAction(
+                    new[] { string.Empty, "99999", CardActions.PendingHex("99999"), string.Empty },
+                    DateTime.Now.Ticks,
+                    CardActions.Block,
+                    DateTime.Now.AddMinutes(-1));
+
+                int calls = 0;
+                var client = new FakeInnerageClient
+                {
+                    BlockedUserHandler = (block, address, hex, template, token) =>
+                    {
+                        calls++;
+                        return Task.FromResult(true);
+                    }
+                };
+
+                using (var scheduler = new BlockRetryScheduler(employees, client,
+                           new EventQueue(eventsDb)))
+                {
+                    await scheduler.ProcessDueEventsAsync(CancellationToken.None);
+
+                    // Карта появилась, но событие ждало именно сопоставления.
+                    employees.ReplaceAll(new[]
+                    {
+                        new EmployeeCard
+                        {
+                            UserName = "Иван",
+                            UserAddress = "U1",
+                            CardNumber = "99999",
+                            CardData = "1A00000000000000001869F",
+                            CardId = "1",
+                            CardTemplate = "tpl1"
+                        }
+                    });
+
+                    scheduler.OnInnerageRecovered();
+                    await scheduler.ProcessDueEventsAsync(CancellationToken.None);
+                }
+
+                Assert.Equal(0, calls);
+                Assert.Single(eventsDb.ReadEventList());
+            }
+        }
+
+        [Fact]
+        public async Task OnEmployeesSynchronized_WakesCardMappingWait()
+        {
+            using (var temp = new TempDirectory())
+            {
+                EmloeyesDB employees = CreateEmployeesDb(temp);
+                var eventsDb = new EventsDB("events") { Path = temp.Path };
+                eventsDb.CreateDB();
+                eventsDb.CommitCardAction(
+                    new[] { string.Empty, "99999", CardActions.PendingHex("99999"), string.Empty },
+                    DateTime.Now.Ticks,
+                    CardActions.Block,
+                    DateTime.Now.AddMinutes(-1));
+
+                int calls = 0;
+                var client = new FakeInnerageClient
+                {
+                    BlockedUserHandler = (block, address, hex, template, token) =>
+                    {
+                        calls++;
+                        return Task.FromResult(true);
+                    }
+                };
+
+                using (var scheduler = new BlockRetryScheduler(employees, client,
+                           new EventQueue(eventsDb)))
+                {
+                    await scheduler.ProcessDueEventsAsync(CancellationToken.None);
+
+                    employees.ReplaceAll(new[]
+                    {
+                        new EmployeeCard
+                        {
+                            UserName = "Иван",
+                            UserAddress = "U1",
+                            CardNumber = "99999",
+                            CardData = "1A00000000000000001869F",
+                            CardId = "1",
+                            CardTemplate = "tpl1"
+                        }
+                    });
+
+                    scheduler.OnEmployeesSynchronized();
+                    await scheduler.ProcessDueEventsAsync(CancellationToken.None);
+                }
+
+                Assert.Equal(1, calls);
+                Assert.Empty(eventsDb.ReadEventList());
+            }
+        }
+
+        [Fact]
         public async Task ProcessDueEvents_UnblockEventUnblocksCard()
         {
             using (var temp = new TempDirectory())

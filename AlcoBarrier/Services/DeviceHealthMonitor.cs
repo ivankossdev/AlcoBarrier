@@ -85,6 +85,12 @@ namespace AlcoBarrier
 
         internal event EventHandler<ConnectionHealthChangedEventArgs> HealthChanged;
 
+        /// <summary>
+        /// Возникает только при переходе состояния Innerage offline → online.
+        /// Используется планировщиком для немедленного повтора отложенных операций.
+        /// </summary>
+        internal event EventHandler InnerageRecovered;
+
         internal void Start(CancellationToken token)
         {
             _watchdogToken = token;
@@ -140,6 +146,7 @@ namespace AlcoBarrier
             bool logWarning = false;
             string notificationMessage = null;
             bool notificationIsError = false;
+            bool recovered = false;
 
             lock (_lock)
             {
@@ -154,6 +161,7 @@ namespace AlcoBarrier
                     {
                         logMessage = "Watchdog: Innerage восстановлен";
                         notificationMessage = "Связь с Innerage восстановлена.";
+                        recovered = true;
                     }
                 }
                 else
@@ -175,6 +183,9 @@ namespace AlcoBarrier
 
             LogHealthMessage(logMessage, logWarning);
             RaiseHealthChanged(notificationMessage, notificationIsError);
+
+            if (recovered)
+                InnerageRecovered?.Invoke(this, EventArgs.Empty);
         }
 
         internal void SyncDevices(IEnumerable<string> addresses)
