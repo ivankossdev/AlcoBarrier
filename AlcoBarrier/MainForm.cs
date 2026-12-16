@@ -39,8 +39,6 @@ namespace AlcoBarrier
 
         // ИЗМЕНЕНО (P0.5): периодическая синхронизация сотрудников.
         // Интервал берётся из settings.db (SyncMinutes), см. SettingsDB.GetSyncMinutes.
-        private readonly System.Windows.Forms.Timer _syncTimer = new System.Windows.Forms.Timer();
-        private readonly System.Windows.Forms.Timer _logRetentionTimer = new System.Windows.Forms.Timer();
         private readonly System.Windows.Forms.Timer _clockSyncTimer = new System.Windows.Forms.Timer();
         private readonly System.Windows.Forms.Timer _watchdogTimer = new System.Windows.Forms.Timer();
         private int _clockSyncBusy;
@@ -55,10 +53,10 @@ namespace AlcoBarrier
 
         private static readonly TimeSpan ClockSyncNormalInterval = TimeSpan.FromHours(24);
         private static readonly TimeSpan ClockSyncRetryInterval = TimeSpan.FromMinutes(10);
-        private int _syncBusy;
-        private int _syncMinutes;
         private int _gridRowsLimit = SettingsDB.DefaultGridRowsLimit;
         private SettingsDB _settingsDb;
+        private EmployeeSyncService _employeeSyncService;
+        private LogRetentionService _logRetentionService;
         private NotifyIcon _notifyIcon;
         private bool _trayHintShown;
         private LogUserForm _logUserForm;
@@ -85,8 +83,6 @@ namespace AlcoBarrier
             InitClass();
 
             InitializeTray();
-
-            _syncTimer.Tick += SyncTimer_Tick;
 
             _ = InitializeAsync(_cts.Token);
         }
@@ -131,6 +127,47 @@ namespace AlcoBarrier
             _syncStatusLabel.ToolTipText = tooltip;
         }
 
+        private void EmployeeSyncService_StatusChanged(object sender, EmployeeSyncStatusEventArgs e)
+        {
+            Color orange = Color.FromArgb(255, 235, 156);
+            Color green = Color.FromArgb(198, 239, 206);
+            Color red = Color.FromArgb(255, 199, 206);
+            Color idle = SystemColors.Control;
+
+            switch (e.Kind)
+            {
+                case EmployeeSyncStatusKind.Running:
+                    SetSyncStatus("Синхронизация: идёт...", orange,
+                        $"Синхронизация сотрудников начата в {e.Timestamp:HH:mm}");
+                    break;
+                case EmployeeSyncStatusKind.Canceled:
+                    SetSyncStatus("Синхронизация: —", idle, "Синхронизация отменена");
+                    break;
+                case EmployeeSyncStatusKind.NoResponse:
+                    SetSyncStatus("Синхронизация: ошибка", red, "Нет ответа от Innerage");
+                    break;
+                case EmployeeSyncStatusKind.XmlParseError:
+                    SetSyncStatus("Синхронизация: ошибка", red,
+                        "Ответ Innerage не разобран: " + (e.Error ?? "неизвестная ошибка"));
+                    break;
+                case EmployeeSyncStatusKind.StructureMissing:
+                    SetSyncStatus("Синхронизация: ошибка", red,
+                        "В ответе Innerage нет ожидаемой структуры: " + (e.Error ?? ""));
+                    break;
+                case EmployeeSyncStatusKind.EmptyCards:
+                    SetSyncStatus("Синхронизация: ошибка", red,
+                        "Innerage не вернул ни одной карты");
+                    break;
+                case EmployeeSyncStatusKind.Success:
+                    SetSyncStatus($"Синхронизация: OK {e.Timestamp:HH:mm} ({e.CardCount})", green,
+                        $"Синхронизировано карт: {e.CardCount}");
+                    break;
+                case EmployeeSyncStatusKind.Failed:
+                    SetSyncStatus("Синхронизация: ошибка", red, e.Error);
+                    break;
+            }
+        }
+
         /// <summary>
         /// P1: settings.db всегда лежит в корневом каталоге (из него читается DataPath),
         /// остальные базы — в каталоге данных.
@@ -143,7 +180,8 @@ namespace AlcoBarrier
 
             DataDirectory.SetDataPath(_settingsDb.GetDataPath());
             Logger.Initialize(DataDirectory.LogsPath);
-            StartLogRetention();
+            _logRetentionService = new LogRetentionService(_settingsDb, DataDirectory.LogsPath);
+            _logRetentionService.Start();
 
             new EmloeyesDB("employees") { Path = DataDirectory.DataPath }.CreateDB();
             new EventsDB("events") { Path = DataDirectory.DataPath }.CreateDB();
@@ -197,6 +235,8 @@ namespace AlcoBarrier
                 devices.Count > 0 ? devices[0].IpAddress : null);
 
             requestInner = new RequestInner(ParamsInner[0], ParamsInner[1], ParamsInner[2]);
+            _employeeSyncService = new EmployeeSyncService(requestInner, emploeyesDB);
+            _employeeSyncService.StatusChanged += EmployeeSyncService_StatusChanged;
 
             _alcoDevices.Clear();
             foreach (AlcoDeviceSetting device in devices)
@@ -218,8 +258,6 @@ namespace AlcoBarrier
 
             // ИЗМЕНЕНО: блокировка теперь мгновенная, BlockHour/BlockMinute не используются.
 
-            // ИЗМЕНЕНО (P0.5): интервал периодической синхронизации.
-            _syncMinutes = setDb.GetSyncMinutes();
             // ИЗМЕНЕНО (P1): сколько последних замеров держать в таблице.
             _gridRowsLimit = setDb.GetGridRowsLimit();
 
@@ -248,7 +286,7 @@ namespace AlcoBarrier
 
             try
             {
-                await SychroInnerDBAsync(token);
+                await _employeeSyncService.SynchronizeAsync(token);
             }
             catch (OperationCanceledException)
             {
@@ -261,90 +299,10 @@ namespace AlcoBarrier
             if (!token.IsCancellationRequested)
             {
                 // ИЗМЕНЕНО (P0.5): после стартовой синхронизации включаем периодическую.
-                StartSyncTimer(_syncMinutes);
+                _employeeSyncService.StartPeriodic(_settingsDb.GetSyncMinutes(), token);
                 StartPolling(token);
                 StartClockSync(token);
                 StartWatchdog(token);
-            }
-        }
-
-        private void StartLogRetention()
-        {
-            int days = _settingsDb.GetLogRetentionDays();
-            Logger.Info(days <= 0
-                ? "Логи: автоочистка отключена (LogRetentionDays=0)"
-                : $"Логи: хранение {days} дн.");
-
-            CleanupOldLogs(days);
-            Logger.Info($"Аудит Integriti: снимки хранятся {AuditStore.RetentionDays} дн.");
-            AuditStore.Cleanup(AuditStore.RetentionDays);
-
-            _logRetentionTimer.Interval = (int)TimeSpan.FromHours(24).TotalMilliseconds;
-            _logRetentionTimer.Tick += LogRetentionTimer_Tick;
-            _logRetentionTimer.Start();
-        }
-
-        private void LogRetentionTimer_Tick(object sender, EventArgs e)
-        {
-            try
-            {
-                CleanupOldLogs(_settingsDb.GetLogRetentionDays());
-                AuditStore.Cleanup(AuditStore.RetentionDays);
-            }
-            catch (Exception ex)
-            {
-                Logger.Error("LogRetention error", ex);
-            }
-        }
-
-        private static void CleanupOldLogs(int days)
-        {
-            if (days <= 0)
-                return;
-
-            int deleted = Logger.CleanupOldLogs(DataDirectory.LogsPath, days);
-            if (deleted > 0)
-                Logger.Info($"Логи: удалено {deleted} файлов старше {days} дн.");
-        }
-
-        /// <summary>
-        /// Запускает периодическую синхронизацию сотрудников.
-        /// ИЗМЕНЕНО (P0.5): интервал берётся из settings.db (SyncMinutes).
-        /// Значение &lt;= 0 отключает периодическую синхронизацию — остаётся только стартовая.
-        /// </summary>
-        private void StartSyncTimer(int minutes)
-        {
-            if (minutes <= 0)
-            {
-                _syncTimer.Stop();
-                Logger.Info("SychroInnerDB: периодическая синхронизация отключена (SyncMinutes <= 0)");
-                return;
-            }
-
-            const int maxMinutes = 24 * 60;
-            int intervalMinutes = Math.Min(minutes, maxMinutes);
-
-            _syncTimer.Interval = intervalMinutes * 60 * 1000;
-            _syncTimer.Start();
-
-            Logger.Info($"SychroInnerDB: периодическая синхронизация каждые {intervalMinutes} мин");
-        }
-
-        private async void SyncTimer_Tick(object sender, EventArgs e)
-        {
-            try
-            {
-                await SychroInnerDBAsync(_cts.Token);
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-            catch (Exception ex)
-            {
-                Logger.Error("SyncTimer error", ex);
             }
         }
 
@@ -1246,97 +1204,6 @@ namespace AlcoBarrier
                 _blockRetries.Remove(id);
         }
 
-        private async Task SychroInnerDBAsync(CancellationToken token)
-        {
-            // ИЗМЕНЕНО (P0.5): синхронизация вызывается и из инициализации, и из таймера —
-            // одновременно выполняется только одна, чтобы не дублировать ReplaceAll.
-            if (Interlocked.CompareExchange(ref _syncBusy, 1, 0) != 0)
-                return;
-
-            Color orange = Color.FromArgb(255, 235, 156);
-            Color green = Color.FromArgb(198, 239, 206);
-            Color red = Color.FromArgb(255, 199, 206);
-            Color idle = SystemColors.Control;
-
-            SetSyncStatus("Синхронизация: идёт...", orange,
-                $"Синхронизация сотрудников начата в {DateTime.Now:HH:mm}");
-
-            try
-            {
-                // ИЗМЕНЕНО (этап 3): получаем список карт и атомарно заменяем таблицу
-                // в рамках одной транзакции. Если связь оборвется на середине — база останется старой.
-                UsersParseResult parsed = await requestInner.GetDictUsers(token);
-                if (token.IsCancellationRequested)
-                {
-                    SetSyncStatus("Синхронизация: —", idle, "Синхронизация отменена");
-                    return;
-                }
-
-                // ИЗМЕНЕНО (пункт 1): неудачный или пустой ответ Innerage больше не обнуляет employees.
-                // ИЗМЕНЕНО (рефакторинг XmlHandler): различаем сетевую ошибку, неразобранный XML,
-                // отсутствие ожидаемой структуры и честно пустой список карт — в каждом случае
-                // база остаётся прежней, но в лог пишется своя причина.
-                if (parsed == null)
-                {
-                    SetSyncStatus("Синхронизация: ошибка", red,
-                        "Нет ответа от Innerage");
-                    Logger.Error("SychroInnerDB: не удалось получить ответ от Innerage, " +
-                                 "локальная база employees оставлена без изменений");
-                    return;
-                }
-
-                if (!parsed.XmlParsed)
-                {
-                    SetSyncStatus("Синхронизация: ошибка", red,
-                        "Ответ Innerage не разобран: " + (parsed.Error ?? "неизвестная ошибка"));
-                    Logger.Error($"SychroInnerDB: ответ Innerage не разобран ({parsed.Error}), " +
-                                 $"локальная база employees оставлена без изменений");
-                    return;
-                }
-
-                if (!parsed.StructureFound)
-                {
-                    SetSyncStatus("Синхронизация: ошибка", red,
-                        "В ответе Innerage нет ожидаемой структуры: " + (parsed.Warning ?? ""));
-                    Logger.Warning($"SychroInnerDB: в ответе Innerage нет ожидаемой структуры ({parsed.Warning}), " +
-                                   $"локальная база employees оставлена без изменений");
-                    return;
-                }
-
-                if (parsed.Cards.Count == 0)
-                {
-                    SetSyncStatus("Синхронизация: ошибка", red,
-                        "Innerage не вернул ни одной карты");
-                    Logger.Warning($"SychroInnerDB: Innerage не вернул ни одной карты ({parsed.Warning}), " +
-                                   $"локальная база employees оставлена без изменений");
-                    return;
-                }
-
-                if (!string.IsNullOrEmpty(parsed.Warning))
-                    Logger.Warning($"SychroInnerDB: {parsed.Warning}");
-
-                await Task.Run(() => emploeyesDB.ReplaceAll(parsed.Cards), token);
-
-                SetSyncStatus($"Синхронизация: OK {DateTime.Now:HH:mm} ({parsed.Cards.Count})", green,
-                    $"Синхронизировано карт: {parsed.Cards.Count}");
-                Logger.Info($"SychroInnerDB: employees синхронизирована, карт: {parsed.Cards.Count}");
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                SetSyncStatus("Синхронизация: —", idle, "Синхронизация отменена");
-                throw;
-            }
-            catch (Exception ex)
-            {
-                SetSyncStatus("Синхронизация: ошибка", red, ex.Message);
-                throw;
-            }
-            finally
-            {
-                Interlocked.Exchange(ref _syncBusy, 0);
-            }
-        }
-
         // ---------- P1: трей, настройки, выход ----------
 
         private void InitializeTray()
@@ -1505,9 +1372,8 @@ namespace AlcoBarrier
             _gridRowsLimit = _settingsDb.GetGridRowsLimit();
             Autostart.Apply(_settingsDb.GetAutostart());
 
-            _syncMinutes = _settingsDb.GetSyncMinutes();
-            _syncTimer.Stop();
-            StartSyncTimer(_syncMinutes);
+            int syncMinutes = _settingsDb.GetSyncMinutes();
+            _employeeSyncService.StartPeriodic(syncMinutes, _cts.Token);
 
             RestartAlcoDevices();
 
@@ -1537,7 +1403,7 @@ namespace AlcoBarrier
                     "AlcoBarrier", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
 
-            Logger.Info($"Настройки применены: sync={_syncMinutes}мин, " +
+            Logger.Info($"Настройки применены: sync={syncMinutes}мин, " +
                         $"grid={_gridRowsLimit} строк");
         }
 
@@ -1578,10 +1444,8 @@ namespace AlcoBarrier
                 _alcoServiceForm = null;
             }
 
-            _syncTimer.Stop();
-            _syncTimer.Dispose();
-            _logRetentionTimer.Stop();
-            _logRetentionTimer.Dispose();
+            _employeeSyncService?.Dispose();
+            _logRetentionService?.Dispose();
             _clockSyncTimer.Stop();
             _clockSyncTimer.Dispose();
             _watchdogTimer.Stop();

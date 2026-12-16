@@ -7,7 +7,7 @@ using System.Threading.Tasks;
 
 namespace AlcoBarrier
 {
-    public class RequestInner : IDisposable
+    public class RequestInner : IInnerageClient, IDisposable
     {
         private HttpClient client;
 
