@@ -122,24 +122,51 @@ namespace AlcoBarrier
         private async Task ProcessCardActionAsync(string[] rows, string deviceIp, bool positive,
             CancellationToken token)
         {
-            using (await _cardLocks.AcquireAsync(rows[4], token))
-            {
-                string[] data = await Task.Run(() => _employeesDb.GetUserParam(rows[4]), token);
-                if (data == null)
-                {
-                    Logger.Warning($"Unknown card: {rows[4]} ({deviceIp}, " +
-                                   (positive ? "positive, no block" : "zero, no unblock") + ")");
-                    return;
-                }
+            string cardCode = rows[4];
+            // Полный Wiegand-код не меняется при появлении/исчезновении сотрудника,
+            // поэтому именно он используется для блокировки, events и состояния карты.
+            string cardIdentity = rows.Length > 5 && !string.IsNullOrEmpty(rows[5])
+                ? rows[5]
+                : cardCode;
 
-                long measurementTicks = GetMeasurementTicks(rows[0], rows[1], rows[4], deviceIp);
-                long lastTicks = await _eventQueue.GetLastMeasurementTicksAsync(rows[4], token);
+            using (await _cardLocks.AcquireAsync(cardIdentity, token))
+            {
+                long measurementTicks = GetMeasurementTicks(rows[0], rows[1], cardCode, deviceIp);
+                long lastTicks = await _eventQueue.GetLastMeasurementTicksAsync(cardIdentity, token);
                 if (measurementTicks <= lastTicks)
                 {
-                    Logger.Info($"Карта {rows[4]} ({deviceIp}): замер {rows[0]} {rows[1]} " +
+                    Logger.Info($"Карта {cardCode} ({deviceIp}): замер {rows[0]} {rows[1]} " +
                                 "не новее уже обработанного, действие по карте пропущено");
                     return;
                 }
+
+                string[] data = await Task.Run(() => _employeesDb.GetUserParam(cardCode), token);
+                if (data == null)
+                {
+                    // Карта передана устройством, но сотрудник ещё не синхронизирован
+                    // или сопоставление неоднозначно. Не теряем действие: сохраняем
+                    // задачу с устойчивым идентификатором, планировщик повторит её
+                    // после появления однозначной карты в employees.
+                    string[] pending = new[]
+                    {
+                        string.Empty,
+                        cardIdentity,
+                        CardActions.PendingHex(cardIdentity),
+                        string.Empty
+                    };
+                    string action = positive ? CardActions.Block : CardActions.Unblock;
+                    await _eventQueue.CommitCardActionAsync(pending, measurementTicks, action, token);
+
+                    Logger.Warning($"Карта {cardCode} ({deviceIp}): не найдена или неоднозначна " +
+                                   "в employees; " +
+                                   (positive ? "блокировка" : "разблокировка") +
+                                   " отложена до синхронизации");
+                    return;
+                }
+
+                // В events храним устойчивый идентификатор, а не выбранный номер карты:
+                // он может измениться, когда сотрудник появится в employees.
+                string[] eventData = new[] { data[0], cardIdentity, data[2], data[3] };
 
                 if (positive)
                 {
@@ -150,7 +177,7 @@ namespace AlcoBarrier
 
                     if (blocked)
                     {
-                        int removed = await _eventQueue.CommitCardActionAsync(data,
+                        int removed = await _eventQueue.CommitCardActionAsync(eventData,
                             measurementTicks, null, token);
                         if (removed > 0)
                         {
@@ -162,7 +189,7 @@ namespace AlcoBarrier
                     {
                         // Не удалось заблокировать сразу — оставляем задачу таймеру
                         // для повтора с backoff. Новая задача заменяет старую.
-                        await _eventQueue.CommitCardActionAsync(data, measurementTicks,
+                        await _eventQueue.CommitCardActionAsync(eventData, measurementTicks,
                             CardActions.Block, token);
                         Logger.Warning($"Мгновенная блокировка карты {data[2]} не удалась, " +
                                        "задача оставлена для повтора");
@@ -175,7 +202,7 @@ namespace AlcoBarrier
                     bool unblocked = await _innerageClient.BlockedUser(false,
                         data[0], data[2], data[3], token);
 
-                    int removed = await _eventQueue.CommitCardActionAsync(data,
+                    int removed = await _eventQueue.CommitCardActionAsync(eventData,
                         measurementTicks, unblocked ? null : CardActions.Unblock, token);
                     if (removed > 0)
                     {

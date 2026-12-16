@@ -81,7 +81,7 @@ namespace AlcoBarrier
         public string[] GetArrayResult(string jsonString, out bool aboveThreshold)
         {
             aboveThreshold = false;
-            string[] Message = new string[5];
+            string[] Message = new string[6];
 
             JsonNode jsonNode;
             try
@@ -109,10 +109,15 @@ namespace AlcoBarrier
                         // брался как WiegandLSB & 0xFFFF, поэтому при 32-битном коде,
                         // битах чётности (настройка Н2.19) или отсутствии карты получался
                         // «0», и все замеры выглядели как Unknown card: 0.
-                        if (TryResolveEmployee(record, out string cardNumber, out string employeeName))
+                        if (TryResolveEmployee(record, out string cardNumber, out string employeeName,
+                                out string cardIdentity))
                         {
                             Message[4] = cardNumber;
                             Message[3] = employeeName;
+                            // Устойчивый идентификатор карты — полный Wiegand-код.
+                            // Message[4] остаётся номером, который показывается в UI/loguser
+                            // и может меняться в зависимости от того, какой кандидат нашёлся.
+                            Message[5] = cardIdentity;
 
                             if (employeeName == null)
                             {
@@ -171,7 +176,8 @@ namespace AlcoBarrier
                     Description = record["DescrRU"]?.ToString()
                 };
 
-                if (TryResolveEmployee(record, out string cardNumber, out string employeeName))
+                if (TryResolveEmployee(record, out string cardNumber, out string employeeName,
+                        out _))
                 {
                     deviceEvent.CardNumber = cardNumber;
                     deviceEvent.EmployeeName = employeeName;
@@ -193,16 +199,19 @@ namespace AlcoBarrier
         /// Определяет код карты и сотрудника по Wiegand-полям записи.
         /// Возвращает false, если карта в записи отсутствует.
         /// </summary>
-        private bool TryResolveEmployee(JsonNode record, out string cardNumber, out string employeeName)
+        private bool TryResolveEmployee(JsonNode record, out string cardNumber,
+            out string employeeName, out string cardIdentity)
         {
             cardNumber = null;
             employeeName = null;
+            cardIdentity = null;
 
             List<string> candidates = GetCardCodeCandidates(record);
             if (candidates.Count == 0)
                 return false;
 
-            cardNumber = candidates[0];
+            cardIdentity = candidates[0];
+            cardNumber = cardIdentity;
 
             foreach (string candidate in candidates)
             {
@@ -280,15 +289,23 @@ namespace AlcoBarrier
         /// </summary>
         private static List<string> GetCardCodeCandidates(JsonNode record)
         {
-            List<string> candidates = new List<string>();
-
             if (!TryParseWiegandCode(record["WiegandLSB"]?.ToString(), out ulong lsb))
-                return candidates;
+                return new List<string>();
 
             ulong msb = 0;
             TryParseWiegandCode(record["WiegandMSB"]?.ToString(), out msb);
 
-            ulong code = lsb | (msb << 32);
+            return GetCardCodeCandidates(lsb | (msb << 32));
+        }
+
+        /// <summary>
+        /// Кандидаты номера карты по полному Wiegand-коду. Используется также при
+        /// повторном сопоставлении отложенной операции, когда карта появилась в
+        /// employees позже замера.
+        /// </summary>
+        internal static List<string> GetCardCodeCandidates(ulong code)
+        {
+            List<string> candidates = new List<string>();
             if (code == 0)
                 return candidates;
 

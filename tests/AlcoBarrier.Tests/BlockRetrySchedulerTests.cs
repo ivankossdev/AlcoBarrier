@@ -165,6 +165,77 @@ namespace AlcoBarrier.Tests
         }
 
         [Fact]
+        public async Task ProcessDueEvents_PendingCardWithoutEmployee_KeepsEvent()
+        {
+            using (var temp = new TempDirectory())
+            {
+                EmloeyesDB employees = CreateEmployeesDb(temp);
+                var eventsDb = new EventsDB("events") { Path = temp.Path };
+                eventsDb.CreateDB();
+                eventsDb.CommitCardAction(
+                    new[] { string.Empty, "99999", CardActions.PendingHex("99999"), string.Empty },
+                    DateTime.Now.Ticks,
+                    CardActions.Block,
+                    DateTime.Now.AddMinutes(-1));
+
+                int calls = 0;
+                var client = new FakeInnerageClient
+                {
+                    BlockedUserHandler = (block, address, hex, template, token) =>
+                    {
+                        calls++;
+                        return Task.FromResult(true);
+                    }
+                };
+
+                using (var scheduler = new BlockRetryScheduler(employees, client,
+                           new EventQueue(eventsDb)))
+                {
+                    await scheduler.ProcessDueEventsAsync(CancellationToken.None);
+                }
+
+                Assert.Equal(0, calls);
+                Assert.Single(eventsDb.ReadEventList());
+            }
+        }
+
+        [Fact]
+        public async Task ProcessDueEvents_PendingEvent_ResolvesWiegandCandidates()
+        {
+            using (var temp = new TempDirectory())
+            {
+                EmloeyesDB employees = CreateEmployeesDb(temp);
+                var eventsDb = new EventsDB("events") { Path = temp.Path };
+                eventsDb.CreateDB();
+                eventsDb.CommitCardAction(
+                    new[] { string.Empty, "80904", CardActions.PendingHex("80904"), string.Empty },
+                    DateTime.Now.Ticks,
+                    CardActions.Block,
+                    DateTime.Now.AddMinutes(-1));
+
+                bool? blocked = null;
+                var client = new FakeInnerageClient
+                {
+                    BlockedUserHandler = (block, address, hex, template, token) =>
+                    {
+                        blocked = block;
+                        return Task.FromResult(true);
+                    }
+                };
+
+                using (var scheduler = new BlockRetryScheduler(employees, client,
+                           new EventQueue(eventsDb)))
+                {
+                    await scheduler.ProcessDueEventsAsync(CancellationToken.None);
+                }
+
+                Assert.NotNull(blocked);
+                Assert.True(blocked.Value);
+                Assert.Empty(eventsDb.ReadEventList());
+            }
+        }
+
+        [Fact]
         public async Task ProcessDueEvents_InvalidBlockDateDeletesEvent()
         {
             using (var temp = new TempDirectory())

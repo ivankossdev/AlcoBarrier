@@ -153,13 +153,13 @@ namespace AlcoBarrier
                     // или карту уже удалили/изменили в Innerage, старая команда возвращает 500
                     // (например, Address=U7 больше не существует). Перед операцией
                     // перечитываем актуальные данные по коду карты.
-                    string[] fresh = await Task.Run(() => _employeesDb.GetUserParam(s[1]), token);
+                    string[] fresh = await ResolveFreshCardAsync(s[1], token);
                     if (fresh == null)
                     {
-                        Logger.Warning($"events: карта {s[1]} отсутствует в employees, " +
-                                       $"операция по событию id={s[0]} невозможна — запись удалена");
-                        await _eventQueue.DeleteAsync(s[0], token);
-                        _retries.Remove(s[0]);
+                        string actionName = isBlock ? "блокировка" : "разблокировка";
+                        ScheduleBlockRetry(s[0], isBlock,
+                            $"events: карта {s[1]} не найдена или неоднозначна в employees, " +
+                            $"{actionName} события id={s[0]} отложена; событие оставлено в events");
                         continue;
                     }
 
@@ -194,7 +194,32 @@ namespace AlcoBarrier
             return !_retries.TryGetValue(id, out BlockRetryState state) || state.NextAttempt <= now;
         }
 
-        private void ScheduleBlockRetry(string id, bool isBlock)
+        /// <summary>
+        /// Ищет актуальную карту по стабильному Wiegand-коду и всем его вариантам,
+        /// которые использовались при первичном распознавании записи.
+        /// </summary>
+        private async Task<string[]> ResolveFreshCardAsync(string cardIdentity, CancellationToken token)
+        {
+            if (ulong.TryParse(cardIdentity, NumberStyles.Integer, CultureInfo.InvariantCulture,
+                    out ulong wiegandCode))
+            {
+                foreach (string candidate in MyJson.GetCardCodeCandidates(wiegandCode))
+                {
+                    string[] data = await Task.Run(
+                        () => _employeesDb.GetUserParam(candidate, false), token);
+                    if (data != null)
+                        return data;
+                }
+
+                return null;
+            }
+
+            return await Task.Run(
+                () => _employeesDb.GetUserParam(cardIdentity, false), token);
+        }
+
+        private void ScheduleBlockRetry(string id, bool isBlock,
+            string firstFailureMessage = null)
         {
             if (!_retries.TryGetValue(id, out BlockRetryState state))
             {
@@ -211,9 +236,16 @@ namespace AlcoBarrier
 
             if (state.Failures == 1)
             {
-                string actionName = isBlock ? "блокировка" : "разблокировка";
-                Logger.Warning($"Innerage: {actionName} события id={id} не выполнена, событие оставлено в events, " +
-                               $"повтор через {delaySeconds} с");
+                if (!string.IsNullOrEmpty(firstFailureMessage))
+                {
+                    Logger.Warning(firstFailureMessage);
+                }
+                else
+                {
+                    string actionName = isBlock ? "блокировка" : "разблокировка";
+                    Logger.Warning($"Innerage: {actionName} события id={id} не выполнена, событие оставлено в events, " +
+                                   $"повтор через {delaySeconds} с");
+                }
             }
         }
 
