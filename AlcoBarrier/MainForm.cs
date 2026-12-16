@@ -1,39 +1,16 @@
 using System;
 using System.Collections.Generic;
-using System.ComponentModel;
-using System.Data;
 using System.Diagnostics;
 using System.Drawing;
-using System.Drawing.Imaging;
 using System.IO;
-using System.Linq;
-using System.Net;
-using System.Net.Sockets;
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
 using System.Windows.Forms;
-using System.Xml;
-using System.Globalization;
-using Microsoft.Data.Sqlite;
 
 namespace AlcoBarrier
 {
     public partial class MainForm : Form
     {
-        private readonly CancellationTokenSource _cts = new CancellationTokenSource();
-
+        private readonly AppHost _host;
         private int _gridRowsLimit = SettingsDB.DefaultGridRowsLimit;
-        private SettingsDB _settingsDb;
-        private EmployeeSyncService _employeeSyncService;
-        private LogRetentionService _logRetentionService;
-        private EventQueue _eventQueue;
-        private MeasurementProcessor _measurementProcessor;
-        private BlockRetryScheduler _blockRetryScheduler;
-        private DeviceHealthMonitor _deviceHealthMonitor;
-        private AlcoDevicePool _alcoDevicePool;
-        private ClockSyncService _clockSyncService;
         private NotifyIcon _notifyIcon;
         private bool _trayHintShown;
         private LogUserForm _logUserForm;
@@ -42,26 +19,31 @@ namespace AlcoBarrier
         private ToolStripStatusLabel _syncStatusLabel;
         private bool _exitRequested;
 
+        /// <summary>
+        /// Конструктор для конструктора форм Visual Studio. Рабочее приложение
+        /// создаёт форму через <see cref="MainForm(AppHost)"/>.
+        /// </summary>
         public MainForm()
         {
             InitializeComponent();
+        }
+
+        internal MainForm(AppHost host) : this()
+        {
+            _host = host ?? throw new ArgumentNullException(nameof(host));
 
             InitializeSyncStatusIndicator();
 
-            // ИЗМЕНЕНО (P1): данные и логи живут в постоянном каталоге
-            // (%ProgramData%\AlcoBarrier), а не в текущем рабочем каталоге процесса.
-            DataDirectory.Initialize();
-            Logger.Initialize(Path.Combine(DataDirectory.RootPath, "logs"));
-
-            InitializeData();
+            _gridRowsLimit = _host.GridRowsLimit;
+            _host.EmployeeSyncStatusChanged += EmployeeSyncService_StatusChanged;
+            _host.MeasurementReceived += MeasurementProcessor_MeasurementReceived;
+            _host.HealthChanged += DeviceHealthMonitor_HealthChanged;
+            _host.SystemInfoReceived += AppHost_SystemInfoReceived;
 
             this.FormClosing += MainForm_FormClosing;
 
-            InitClass();
-
+            UpdateConnectionStatus();
             InitializeTray();
-
-            _ = InitializeAsync(_cts.Token);
         }
 
         private void InitializeSyncStatusIndicator()
@@ -145,141 +127,19 @@ namespace AlcoBarrier
             }
         }
 
-        /// <summary>
-        /// P1: settings.db всегда лежит в корневом каталоге (из него читается DataPath),
-        /// остальные базы — в каталоге данных.
-        /// </summary>
-        private void InitializeData()
+        private void AppHost_SystemInfoReceived(object sender, SystemInfoReceivedEventArgs e)
         {
-            _settingsDb = new SettingsDB("settings") { Path = DataDirectory.SettingsPath };
-            _settingsDb.CreateDB();
-            EnsureSettings(_settingsDb);
+            if (IsDisposed)
+                return;
 
-            DataDirectory.SetDataPath(_settingsDb.GetDataPath());
-            Logger.Initialize(DataDirectory.LogsPath);
-            _logRetentionService = new LogRetentionService(_settingsDb, DataDirectory.LogsPath);
-            _logRetentionService.Start();
-
-            new EmloeyesDB("employees") { Path = DataDirectory.DataPath }.CreateDB();
-            new EventsDB("events") { Path = DataDirectory.DataPath }.CreateDB();
-            // loguser теперь месячный: активную базу создаёт LogUsersStore в InitClass.
-        }
-
-        private void EnsureSettings(SettingsDB setDb)
-        {
-            if (setDb.GetCountId(setDb.InnerTable) == 0)
+            if (InvokeRequired)
             {
-                setDb.WriteSettingsInner(setDb.InnerTable, "127.0.0.1", "", "", "0", "5");
-                Logger.Info("settings.db: setInner initialized with defaults (ip=127.0.0.1, block=0h 5m)");
+                try { BeginInvoke(new Action(() => AppHost_SystemInfoReceived(sender, e))); }
+                catch { }
+                return;
             }
 
-            if (setDb.GetCountId(setDb.AlcoTable) == 0)
-            {
-                setDb.WriteSettingsAlco(setDb.AlcoTable, "127.0.0.1");
-                Logger.Info("settings.db: setAlco initialized with defaults (ip=127.0.0.1)");
-            }
-
-            setDb.EnsureAlcoDevices();
-        }
-
-        EmloeyesDB emploeyesDB;
-        EventsDB events;
-        LogUsersStore logUsersStore;
-        MyJson myJson;
-        RequestInner requestInner;
-
-        // ИЗМЕНЕНО: блокировка мгновенная, BlockHour/BlockMinute больше не используются.
-
-        private void InitClass()
-        {
-            SettingsDB setDb = _settingsDb;
-
-            string[] ParamsInner = setDb.GetSettingString(setDb.InnerTable);
-            List<AlcoDeviceSetting> devices = setDb.GetAlcoDevices();
-
-            // ИЗМЕНЕНО (P1): все рабочие базы — в каталоге данных.
-            emploeyesDB = new EmloeyesDB("employees") { Path = DataDirectory.DataPath };
-            events = new EventsDB("events") { Path = DataDirectory.DataPath };
-            logUsersStore = new LogUsersStore(DataDirectory.DataPath,
-                devices.Count > 0 ? devices[0].IpAddress : null);
-
-            requestInner = new RequestInner(ParamsInner[0], ParamsInner[1], ParamsInner[2]);
-            _employeeSyncService = new EmployeeSyncService(requestInner, emploeyesDB);
-            _employeeSyncService.StatusChanged += EmployeeSyncService_StatusChanged;
-
-            // ДОБАВЛЕНО (P2.4): MyJson ищет карты в employees.db каталога данных,
-            // а не в текущем рабочем каталоге процесса.
-            myJson = new MyJson(DataDirectory.DataPath);
-
-            _eventQueue = new EventQueue(events);
-            _measurementProcessor = new MeasurementProcessor(myJson, logUsersStore, emploeyesDB,
-                requestInner, _eventQueue);
-            _measurementProcessor.MeasurementReceived += MeasurementProcessor_MeasurementReceived;
-            _blockRetryScheduler = new BlockRetryScheduler(emploeyesDB, requestInner, _eventQueue);
-            _blockRetryScheduler.Start(_cts.Token);
-
-            _deviceHealthMonitor = new DeviceHealthMonitor(requestInner);
-            _deviceHealthMonitor.HealthChanged += DeviceHealthMonitor_HealthChanged;
-            _alcoDevicePool = new AlcoDevicePool(setDb, _measurementProcessor, _deviceHealthMonitor);
-            _clockSyncService = new ClockSyncService(setDb,
-                () => _alcoDevicePool.GetDeviceSnapshot());
-
-            // ИЗМЕНЕНО: блокировка теперь мгновенная, BlockHour/BlockMinute не используются.
-
-            // ИЗМЕНЕНО (P1): сколько последних замеров держать в таблице.
-            _gridRowsLimit = setDb.GetGridRowsLimit();
-
-            // ИЗМЕНЕНО (P1): автозапуск при входе в систему.
-            Autostart.Apply(setDb.GetAutostart());
-        }
-
-        private async Task InitializeAsync(CancellationToken token)
-        {
-            try
-            {
-                await SystemInfoAsync(token);
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (Exception ex)
-            {
-                Logger.Error("SystemInfo error", ex);
-            }
-
-            if (token.IsCancellationRequested) return;
-
-            // ИЗМЕНЕНО (P1): проверка Check_Databases удалена — базы только что созданы
-            // в InitializeData, повторная проверка всегда возвращала true.
-
-            try
-            {
-                await _employeeSyncService.SynchronizeAsync(token);
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (Exception ex)
-            {
-                Logger.Error("SychroInnerDB error", ex);
-            }
-
-            if (!token.IsCancellationRequested)
-            {
-                // ИЗМЕНЕНО (P0.5): после стартовой синхронизации включаем периодическую.
-                _employeeSyncService.StartPeriodic(_settingsDb.GetSyncMinutes(), token);
-                _alcoDevicePool.StartPolling(token);
-                _clockSyncService.Start(token);
-                _deviceHealthMonitor.Start(token);
-            }
-        }
-
-        private async Task SystemInfoAsync(CancellationToken token)
-        {
-            string result = await requestInner.GetSystemInfo(token);
-            if (token.IsCancellationRequested) return;
-            toolStripStatusLabel1.Text = result;
-
+            toolStripStatusLabel1.Text = e.Text;
             UpdateConnectionStatus();
         }
 
@@ -325,7 +185,7 @@ namespace AlcoBarrier
             Color green = Color.FromArgb(198, 239, 206);
             Color red = Color.FromArgb(255, 199, 206);
             Color orange = Color.FromArgb(255, 235, 156);
-            ConnectionHealthSnapshot health = _deviceHealthMonitor.GetSnapshot();
+            ConnectionHealthSnapshot health = _host.GetHealthSnapshot();
 
             if (toolStripStatusLabel1 != null)
             {
@@ -513,7 +373,7 @@ namespace AlcoBarrier
         {
             if (_logUserForm == null || _logUserForm.IsDisposed)
             {
-                _logUserForm = new LogUserForm(logUsersStore);
+                _logUserForm = new LogUserForm(_host.LogUsersStore);
                 _logUserForm.FormClosed += (s, e) => _logUserForm = null;
                 _logUserForm.Show();
             }
@@ -530,7 +390,7 @@ namespace AlcoBarrier
         {
             if (_alcoMemoryForm == null || _alcoMemoryForm.IsDisposed)
             {
-                List<AlcoDeviceSetting> devices = _settingsDb.GetAlcoDevices();
+                List<AlcoDeviceSetting> devices = _host.SettingsDb.GetAlcoDevices();
                 if (devices.Count == 0)
                 {
                     MessageBox.Show(this, "Алкотестеры не настроены.", "AlcoBarrier",
@@ -555,7 +415,7 @@ namespace AlcoBarrier
         {
             if (_alcoServiceForm == null || _alcoServiceForm.IsDisposed)
             {
-                List<AlcoDeviceSetting> devices = _settingsDb.GetAlcoDevices();
+                List<AlcoDeviceSetting> devices = _host.SettingsDb.GetAlcoDevices();
                 if (devices.Count == 0)
                 {
                     MessageBox.Show(this, "Алкотестеры не настроены.", "AlcoBarrier",
@@ -606,7 +466,7 @@ namespace AlcoBarrier
 
         private void OpenSettings()
         {
-            using (var form = new SettingsForm(_settingsDb))
+            using (var form = new SettingsForm(_host.SettingsDb))
             {
                 if (form.ShowDialog(this) != DialogResult.OK)
                     return;
@@ -622,31 +482,16 @@ namespace AlcoBarrier
         /// </summary>
         private void ReloadRuntimeSettings()
         {
-            _gridRowsLimit = _settingsDb.GetGridRowsLimit();
-            Autostart.Apply(_settingsDb.GetAutostart());
+            SettingsApplyResult result = _host.ApplySettings(!_exitRequested);
+            _gridRowsLimit = result.GridRowsLimit;
 
-            int syncMinutes = _settingsDb.GetSyncMinutes();
-            _employeeSyncService.StartPeriodic(syncMinutes, _cts.Token);
-
-            if (!_exitRequested)
-                _alcoDevicePool.Restart(_cts.Token);
-
-            _clockSyncService.ApplySettings(_cts.Token);
-
-            string configuredPath = _settingsDb.GetDataPath();
-            string effectivePath = string.IsNullOrWhiteSpace(configuredPath)
-                ? DataDirectory.RootPath
-                : Path.GetFullPath(configuredPath);
-
-            if (!string.Equals(effectivePath, DataDirectory.DataPath, StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrEmpty(result.ChangedDataPath))
             {
                 MessageBox.Show(this,
-                    "Каталог данных изменён. Он будет использован после перезапуска приложения:\n" + effectivePath,
+                    "Каталог данных изменён. Он будет использован после перезапуска приложения:\n" +
+                    result.ChangedDataPath,
                     "AlcoBarrier", MessageBoxButtons.OK, MessageBoxIcon.Information);
             }
-
-            Logger.Info($"Настройки применены: sync={syncMinutes}мин, " +
-                        $"grid={_gridRowsLimit} строк");
         }
 
         private void MainForm_FormClosing(object sender, FormClosingEventArgs e)
@@ -686,11 +531,7 @@ namespace AlcoBarrier
                 _alcoServiceForm = null;
             }
 
-            _employeeSyncService?.Dispose();
-            _logRetentionService?.Dispose();
-            _blockRetryScheduler?.Dispose();
-            _clockSyncService?.Dispose();
-            _deviceHealthMonitor?.Dispose();
+            _host.Shutdown();
 
             if (_notifyIcon != null)
             {
@@ -698,11 +539,6 @@ namespace AlcoBarrier
                 _notifyIcon.Dispose();
                 _notifyIcon = null;
             }
-
-            _cts.Cancel();
-            _alcoDevicePool?.StopAll();
-
-            requestInner?.Dispose();
         }
     }
 }

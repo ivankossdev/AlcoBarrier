@@ -119,6 +119,7 @@
     <Compile Include="DB\EventsDB.cs" />
     <Compile Include="DB\LogUsersDB.cs" />
     <Compile Include="DB\LogUsersStore.cs" />
+    <Compile Include="App\AppHost.cs" />
     <Compile Include="Autostart.cs" />
     <Compile Include="Logger.cs" />
     <Compile Include="Services\EmployeeSyncService.cs" />
