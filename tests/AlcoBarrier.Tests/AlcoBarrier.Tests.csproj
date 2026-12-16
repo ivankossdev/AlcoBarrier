@@ -9,6 +9,8 @@
     <GenerateBindingRedirectsOutputType>true</GenerateBindingRedirectsOutputType>
   </PropertyGroup>
 
+  <!-- Версии прикладных пакетов повторяют AlcoBarrier\packages.config:
+       иначе ProjectReference к .NET Framework проекту получает конфликтующие сборки. -->
   <ItemGroup>
     <PackageReference Include="Microsoft.Bcl.AsyncInterfaces" Version="7.0.0" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="7.0.9" />
