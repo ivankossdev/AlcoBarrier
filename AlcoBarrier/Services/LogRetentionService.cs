@@ -31,6 +31,18 @@ namespace AlcoBarrier
 
         public void Start()
         {
+            ApplySettings();
+
+            int intervalMs = (int)CleanupInterval.TotalMilliseconds;
+            _timer.Change(intervalMs, intervalMs);
+        }
+
+        /// <summary>
+        /// Применяет текущий срок хранения сразу, не дожидаясь следующего
+        /// суточного срабатывания таймера.
+        /// </summary>
+        internal void ApplySettings()
+        {
             int days = _settingsDb.GetLogRetentionDays();
             Logger.Info(days <= 0
                 ? "Логи: автоочистка отключена (LogRetentionDays=0)"
@@ -39,9 +51,6 @@ namespace AlcoBarrier
             CleanupOldLogs(days);
             Logger.Info($"Аудит Integriti: снимки хранятся {AuditStore.RetentionDays} дн.");
             _auditCleanup(AuditStore.RetentionDays);
-
-            int intervalMs = (int)CleanupInterval.TotalMilliseconds;
-            _timer.Change(intervalMs, intervalMs);
         }
 
         private void OnTimer(object state)

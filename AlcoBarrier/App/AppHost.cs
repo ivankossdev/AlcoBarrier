@@ -51,6 +51,7 @@ namespace AlcoBarrier
         private readonly AlcoDevicePool _alcoDevicePool;
         private readonly ClockSyncService _clockSyncService;
         private readonly CardOperationLock _cardLocks = new CardOperationLock();
+        private int _logRetentionDays;
         private bool _started;
         private bool _shutdown;
 
@@ -68,6 +69,7 @@ namespace AlcoBarrier
             DataDirectory.SetDataPath(_settingsDb.GetDataPath());
             Logger.Initialize(DataDirectory.LogsPath);
             _logRetentionService = new LogRetentionService(_settingsDb, DataDirectory.LogsPath);
+            _logRetentionDays = _settingsDb.GetLogRetentionDays();
 
             new EmloeyesDB("employees") { Path = DataDirectory.DataPath }.CreateDB();
             new EventsDB("events") { Path = DataDirectory.DataPath }.CreateDB();
@@ -202,6 +204,20 @@ namespace AlcoBarrier
                 _alcoDevicePool.Restart(_cts.Token);
 
             _clockSyncService.ApplySettings(_cts.Token);
+
+            int logRetentionDays = _settingsDb.GetLogRetentionDays();
+            if (logRetentionDays != _logRetentionDays)
+            {
+                _logRetentionDays = logRetentionDays;
+                try
+                {
+                    _logRetentionService.ApplySettings();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error("LogRetention error", ex);
+                }
+            }
 
             string configuredPath = _settingsDb.GetDataPath();
             string effectivePath = string.IsNullOrWhiteSpace(configuredPath)
