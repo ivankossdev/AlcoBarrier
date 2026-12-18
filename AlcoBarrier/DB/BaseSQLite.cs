@@ -1,4 +1,4 @@
-﻿using Microsoft.Data.Sqlite;
+using Microsoft.Data.Sqlite;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -19,18 +19,40 @@ namespace AlcoBarrier
         }
 
         // ДОБАВЛЕНО (этап 3): централизованное создание подключения.
-        // Включает WAL (для параллельного чтения/записи) и таймаут (защита от Database is locked).
+        // busy_timeout — настройка конкретного соединения, поэтому её повторяем.
+        // journal_mode=WAL — свойство файла БД; выставляется один раз при
+        // инициализации/создании базы (EnsureJournalMode), а не на каждом соединении.
         private SqliteConnection GetConnection()
         {
-            var connection = new SqliteConnection($"Data Source={Path}\\{NameDataBase}.db;Default Timeout=5");
-            connection.Open();
+            SqliteConnection connection = OpenConnection();
 
             using (var command = connection.CreateCommand())
             {
-                command.CommandText = "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;";
+                command.CommandText = "PRAGMA busy_timeout=5000;";
                 command.ExecuteNonQuery();
             }
             return connection;
+        }
+
+        private SqliteConnection OpenConnection()
+        {
+            var connection = new SqliteConnection($"Data Source={Path}\\{NameDataBase}.db;Default Timeout=5");
+            connection.Open();
+            return connection;
+        }
+
+        /// <summary>
+        /// Включает WAL. Режим журнала сохраняется в файле БД, поэтому достаточно
+        /// выполнить один раз при создании/инициализации базы.
+        /// </summary>
+        protected void EnsureJournalMode()
+        {
+            using (var connection = OpenConnection())
+            using (var command = connection.CreateCommand())
+            {
+                command.CommandText = "PRAGMA journal_mode=WAL;";
+                command.ExecuteNonQuery();
+            }
         }
 
         // ДОБАВЛЕНО (этап 3): выполнение группы команд в одной транзакции.

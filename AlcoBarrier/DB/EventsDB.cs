@@ -35,6 +35,7 @@ namespace AlcoBarrier
 
             Write("CREATE TABLE IF NOT EXISTS card_measurement_state " +
                   "(code TEXT NOT NULL COLLATE NOCASE PRIMARY KEY, last_ticks INTEGER NOT NULL);");
+            EnsureJournalMode();
 
             return $"База данных {NameDataBase} создана \n";
         }

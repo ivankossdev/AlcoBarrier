@@ -67,8 +67,8 @@ namespace AlcoBarrier
 
                 var polling = new AlcoPollingService(
                     (request, ct) => context.Reader.GetRequestCmd(request, ct),
-                    () => _settingsDb.GetAlcoDeviceCheckpoint(context.IpAddress),
-                    value => _settingsDb.SetAlcoDeviceCheckpoint(context.IpAddress, value),
+                    () => context.Checkpoint.Value,
+                    value => context.Checkpoint.SaveIfChanged(value),
                     (result, ct) => _measurementProcessor.ProcessAsync(result, context.IpAddress, ct),
                     (ms, ct) => Task.Delay(ms, ct),
                     info: message => Logger.Info($"[{context.IpAddress}] {message}"),
@@ -114,23 +114,44 @@ namespace AlcoBarrier
 
         internal void Restart(CancellationToken token)
         {
+            // Старый цикл отменяется, но не ожидается: переносим объекты чекпоинта
+            // в новые контексты, чтобы поздняя запись старого цикла не потерялась
+            // из-за того, что новый контекст уже прочитал БД.
+            var existingCheckpoints =
+                new Dictionary<string, DeviceCheckpoint>(StringComparer.OrdinalIgnoreCase);
+            foreach (AlcoDeviceContext context in GetDeviceSnapshot())
+            {
+                if (context.Checkpoint != null)
+                    existingCheckpoints[context.IpAddress] = context.Checkpoint;
+            }
+
             StopAll();
-            List<AlcoDeviceContext> devices = LoadDevicesFromSettings();
+            List<AlcoDeviceContext> devices = LoadDevicesFromSettings(existingCheckpoints);
             StartPolling(token);
 
             Logger.Info($"Алкотестеры: опрос перезапущен, устройств: {devices.Count}");
         }
 
-        private List<AlcoDeviceContext> LoadDevicesFromSettings()
+        private List<AlcoDeviceContext> LoadDevicesFromSettings(
+            IReadOnlyDictionary<string, DeviceCheckpoint> existingCheckpoints = null)
         {
             var loaded = new List<AlcoDeviceContext>();
             foreach (AlcoDeviceSetting device in _settingsDb.GetAlcoDevices())
             {
+                DeviceCheckpoint checkpoint;
+                if (existingCheckpoints == null ||
+                    !existingCheckpoints.TryGetValue(device.IpAddress, out checkpoint))
+                {
+                    checkpoint = new DeviceCheckpoint(device.IpAddress, device.LastRecord,
+                        (ip, value) => _settingsDb.SetAlcoDeviceCheckpoint(ip, value));
+                }
+
                 loaded.Add(new AlcoDeviceContext
                 {
                     IpAddress = device.IpAddress,
                     Name = device.Name,
-                    Reader = _readerFactory(device.IpAddress)
+                    Reader = _readerFactory(device.IpAddress),
+                    Checkpoint = checkpoint
                 });
             }
 

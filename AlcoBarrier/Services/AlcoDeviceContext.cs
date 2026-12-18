@@ -11,5 +11,6 @@ namespace AlcoBarrier
         public string Name;
         public IAlcoReader Reader;
         public CancellationTokenSource Cts;
+        public DeviceCheckpoint Checkpoint;
     }
 }

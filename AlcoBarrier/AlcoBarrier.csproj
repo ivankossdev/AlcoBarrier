@@ -145,6 +145,7 @@
     <Compile Include="Services\MeasurementProcessor.cs" />
     <Compile Include="Services\BlockRetryScheduler.cs" />
     <Compile Include="Services\AlcoDeviceContext.cs" />
+    <Compile Include="Services\DeviceCheckpoint.cs" />
     <Compile Include="Services\DeviceHealthMonitor.cs" />
     <Compile Include="Services\AlcoDevicePool.cs" />
     <Compile Include="Services\ClockSyncService.cs" />

@@ -74,6 +74,7 @@ namespace AlcoBarrier
 
             // Миграция уже существующих баз: CREATE TABLE IF NOT EXISTS не добавляет колонки.
             MigrateColumns();
+            EnsureJournalMode();
 
             return $"База данных {NameDataBase} создана \n";
         }

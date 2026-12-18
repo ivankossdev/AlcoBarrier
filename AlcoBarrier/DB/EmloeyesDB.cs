@@ -26,6 +26,7 @@ namespace AlcoBarrier
 
             // ДОБАВЛЕНО (этап 3): индекс для быстрого поиска карты по коду.
             Write("CREATE INDEX IF NOT EXISTS idx_employees_code ON employees(code);");
+            EnsureJournalMode();
 
             return $"База данных {NameDataBase} создана \n";
         }

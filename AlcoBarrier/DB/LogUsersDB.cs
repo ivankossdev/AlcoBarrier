@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -31,6 +31,7 @@ namespace AlcoBarrier
 
             Write("CREATE INDEX IF NOT EXISTS idx_loguser_date ON loguser(date);");
             Write("CREATE INDEX IF NOT EXISTS idx_loguser_cardnum ON loguser(cardnum);");
+            EnsureJournalMode();
 
             return $"База данных {NameDataBase} создана \n";
         }
