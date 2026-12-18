@@ -1,8 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Drawing;
-using System.IO;
 using System.Windows.Forms;
 
 namespace AlcoBarrier
@@ -14,6 +12,7 @@ namespace AlcoBarrier
         private NotifyIcon _notifyIcon;
         private bool _trayHintShown;
         private LogUserForm _logUserForm;
+        private LogViewerForm _logViewerForm;
         private AlcoMemoryForm _alcoMemoryForm;
         private AlcoServiceForm _alcoServiceForm;
         private ToolStripStatusLabel _syncStatusLabel;
@@ -324,7 +323,7 @@ namespace AlcoBarrier
             var menu = new ContextMenuStrip();
             menu.Items.Add("Открыть", null, (s, e) => ShowFromTray());
             menu.Items.Add("Настройки...", null, (s, e) => OpenSettings());
-            menu.Items.Add("Открыть папку с логами", null, (s, e) => OpenLogsFolder());
+            menu.Items.Add("Логи программы...", null, (s, e) => OpenLogViewerForm());
             menu.Items.Add("Журнал замеров", null, (s, e) => OpenLogUserForm());
             menu.Items.Add("Читать память алкотестера", null, (s, e) => OpenAlcoMemoryForm());
             menu.Items.Add("Сервис алкотестера...", null, (s, e) => OpenAlcoServiceForm());
@@ -347,25 +346,20 @@ namespace AlcoBarrier
             };
         }
 
-        private void OpenLogsFolder()
+        private void OpenLogViewerForm()
         {
-            try
+            if (_logViewerForm == null || _logViewerForm.IsDisposed)
             {
-                string path = DataDirectory.LogsPath;
-                Directory.CreateDirectory(path);
-
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = path,
-                    UseShellExecute = true
-                });
+                _logViewerForm = new LogViewerForm(DataDirectory.LogsPath);
+                _logViewerForm.FormClosed += (s, e) => _logViewerForm = null;
+                _logViewerForm.Show();
             }
-            catch (Exception ex)
+            else
             {
-                Logger.Error($"Не удалось открыть папку логов: {DataDirectory.LogsPath}", ex);
-                MessageBox.Show(this,
-                    "Не удалось открыть папку с логами:\n" + ex.Message,
-                    "AlcoBarrier", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                if (_logViewerForm.WindowState == FormWindowState.Minimized)
+                    _logViewerForm.WindowState = FormWindowState.Normal;
+
+                _logViewerForm.Activate();
             }
         }
 
@@ -515,6 +509,12 @@ namespace AlcoBarrier
             {
                 _logUserForm.Close();
                 _logUserForm = null;
+            }
+
+            if (_logViewerForm != null)
+            {
+                _logViewerForm.Close();
+                _logViewerForm = null;
             }
 
             if (_alcoMemoryForm != null)

@@ -119,6 +119,7 @@
     <Reference Include="System.Data" />
     <Reference Include="System.Deployment" />
     <Reference Include="System.Drawing" />
+    <Reference Include="System.IO.Compression" />
     <Reference Include="System.Net.Http" />
     <Reference Include="System.Windows.Forms" />
     <Reference Include="System.Xml" />
@@ -133,6 +134,7 @@
     <Compile Include="Autostart.cs" />
     <Compile Include="ExceptionText.cs" />
     <Compile Include="Logger.cs" />
+    <Compile Include="LogFiles.cs" />
     <Compile Include="WindowsSecurity.cs" />
     <Compile Include="Services\EmployeeSyncService.cs" />
     <Compile Include="Services\LogRetentionService.cs" />
@@ -164,6 +166,9 @@
       <SubType>Form</SubType>
     </Compile>
     <Compile Include="LogUserForm.cs">
+      <SubType>Form</SubType>
+    </Compile>
+    <Compile Include="LogViewerForm.cs">
       <SubType>Form</SubType>
     </Compile>
     <Compile Include="MainForm.cs">
