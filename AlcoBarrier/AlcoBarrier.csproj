@@ -130,6 +130,7 @@
     <Compile Include="DB\LogUsersStore.cs" />
     <Compile Include="App\AppHost.cs" />
     <Compile Include="Autostart.cs" />
+    <Compile Include="ExceptionText.cs" />
     <Compile Include="Logger.cs" />
     <Compile Include="Services\EmployeeSyncService.cs" />
     <Compile Include="Services\LogRetentionService.cs" />

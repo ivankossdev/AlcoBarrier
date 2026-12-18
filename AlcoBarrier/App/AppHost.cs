@@ -72,6 +72,7 @@ namespace AlcoBarrier
                 devices.Count > 0 ? devices[0].IpAddress : null);
 
             _innerageClient = new RequestInner(ParamsInner[0], ParamsInner[1], ParamsInner[2]);
+            Logger.Info($"Innerage: адрес http://{ParamsInner[0]}");
             _employeeSyncService = new EmployeeSyncService(_innerageClient, _employeesDb);
             _employeeSyncService.StatusChanged += (sender, args) =>
                 EmployeeSyncStatusChanged?.Invoke(this, args);
@@ -181,6 +182,18 @@ namespace AlcoBarrier
 
         private async Task InitializeAsync(CancellationToken token)
         {
+            if (token.IsCancellationRequested)
+                return;
+
+            // ИЗМЕНЕНО: опрос устройств и синхронизация часов запускаются сразу и не ждут
+            // Innerage. При недоступном Innerage стартовые SystemInfo и GetDictUsers
+            // занимают до ~20 секунд, и всё это время алкотестеры не опрашивались.
+            // Сначала запускаем синхронизацию часов, чтобы как можно раньше получить
+            // смещения для корректного порядка операций по картам.
+            _clockSyncService.Start(token);
+            _alcoDevicePool.StartPolling(token);
+            _deviceHealthMonitor.Start(token);
+
             try
             {
                 string result = await _innerageClient.GetSystemInfo(token);
@@ -216,11 +229,6 @@ namespace AlcoBarrier
             {
                 // ИЗМЕНЕНО (P0.5): после стартовой синхронизации включаем периодическую.
                 _employeeSyncService.StartPeriodic(_settingsDb.GetSyncMinutes(), token);
-                // Сначала запускаем синхронизацию часов, чтобы как можно раньше получить
-                // смещения для корректного порядка операций по картам.
-                _clockSyncService.Start(token);
-                _alcoDevicePool.StartPolling(token);
-                _deviceHealthMonitor.Start(token);
             }
         }
 

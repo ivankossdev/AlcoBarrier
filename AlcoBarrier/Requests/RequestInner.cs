@@ -45,7 +45,7 @@ namespace AlcoBarrier
                     if (!response.IsSuccessStatusCode)
                     {
                         string body = await ReadBodySnippetAsync(response);
-                        Logger.Warning($"Innerage SystemInfo: HTTP {(int)response.StatusCode} {response.ReasonPhrase}; тело: {body}");
+                        Logger.Warning($"Innerage [{IpAddress}] SystemInfo: HTTP {(int)response.StatusCode} {response.ReasonPhrase}; тело: {body}");
                         MyResult = $"Innerage HTTP {(int)response.StatusCode} {response.ReasonPhrase}";
                     }
                     else
@@ -61,6 +61,7 @@ namespace AlcoBarrier
             }
             catch (Exception e)
             {
+                Logger.Warning($"Innerage [{IpAddress}] SystemInfo: {ExceptionText.Describe(e)}");
                 MyResult = $"Message :{e.Message}";
             }
             return MyResult;
@@ -82,7 +83,7 @@ namespace AlcoBarrier
                     if (response.IsSuccessStatusCode)
                         return null;
 
-                    return $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}";
+                    return $"[{IpAddress}] HTTP {(int)response.StatusCode} {response.ReasonPhrase}";
                 }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -91,7 +92,7 @@ namespace AlcoBarrier
             }
             catch (Exception e)
             {
-                return e.Message;
+                return $"[{IpAddress}] {ExceptionText.Describe(e)}";
             }
         }
 
@@ -122,7 +123,7 @@ namespace AlcoBarrier
 
                     if (page > 50)
                     {
-                        Logger.Warning("GetDictUsers: превышено 50 страниц, синхронизация прервана");
+                        Logger.Warning($"GetDictUsers [{IpAddress}]: превышено 50 страниц, синхронизация прервана");
                         return null;
                     }
 
@@ -133,7 +134,7 @@ namespace AlcoBarrier
                         if (!response.IsSuccessStatusCode)
                         {
                             string body = await ReadBodySnippetAsync(response);
-                            Logger.Warning($"GetDictUsers: HTTP {(int)response.StatusCode} {response.ReasonPhrase} " +
+                            Logger.Warning($"GetDictUsers [{IpAddress}]: HTTP {(int)response.StatusCode} {response.ReasonPhrase} " +
                                            $"(страница {page}); тело: {body}");
                             return null;
                         }
@@ -146,7 +147,7 @@ namespace AlcoBarrier
 
                     if (!pageResult.XmlParsed || !pageResult.StructureFound)
                     {
-                        Logger.Warning($"GetDictUsers: страница {page} не разобрана: " +
+                        Logger.Warning($"GetDictUsers [{IpAddress}]: страница {page} не разобрана: " +
                                        $"{pageResult.Error ?? pageResult.Warning}");
                         return null;
                     }
@@ -175,12 +176,13 @@ namespace AlcoBarrier
             {
                 // HttpClient.Timeout тоже приходит как OperationCanceledException,
                 // но токен приложения при этом не отменён — это таймаут, а не закрытие.
-                Logger.Warning($"GetDictUsers: таймаут запроса Innerage ({e.Message})");
+                Logger.Warning($"GetDictUsers [{IpAddress}]: таймаут запроса Innerage " +
+                               $"({client.Timeout.TotalSeconds:0} с): {ExceptionText.Describe(e)}");
                 return null;
             }
             catch (Exception e)
             {
-                Logger.Warning($"GetDictUsers failed: {e.Message}");
+                Logger.Warning($"GetDictUsers [{IpAddress}] failed: {ExceptionText.Describe(e)}");
                 return null;
             }
 
@@ -208,7 +210,7 @@ namespace AlcoBarrier
         {
             if (string.IsNullOrWhiteSpace(userAddress) || string.IsNullOrWhiteSpace(cardHex))
             {
-                Logger.Warning("BlockedUser: некорректные данные карты (пустой адрес или CardData)");
+                Logger.Warning($"BlockedUser [{IpAddress}]: некорректные данные карты (пустой адрес или CardData)");
                 return false;
             }
 
@@ -228,7 +230,7 @@ namespace AlcoBarrier
                         responseBody, cardHex, block, fallbackCardTemplate,
                         out string updatedUserXml, out string error))
                 {
-                    Logger.Warning($"BlockedUser block={block}, address={userAddress}: {error}");
+                    Logger.Warning($"BlockedUser [{IpAddress}] block={block}, address={userAddress}: {error}");
                     return false;
                 }
 
@@ -243,7 +245,7 @@ namespace AlcoBarrier
 
                     if (!response.IsSuccessStatusCode)
                     {
-                        Logger.Warning($"BlockedUser block={block}, address={userAddress} не выполнено: " +
+                        Logger.Warning($"BlockedUser [{IpAddress}] block={block}, address={userAddress} не выполнено: " +
                                        $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}: " +
                                        $"{RequestAlcoReader.Snippet(body)}");
                         return false;
@@ -255,7 +257,7 @@ namespace AlcoBarrier
                 string verifyBody = await GetUserFullXmlAsync(userAddress, token);
                 if (verifyBody == null)
                 {
-                    Logger.Warning($"BlockedUser block={block}, address={userAddress}: " +
+                    Logger.Warning($"BlockedUser [{IpAddress}] block={block}, address={userAddress}: " +
                                    "не удалось перечитать карту для проверки");
                     return false;
                 }
@@ -264,7 +266,7 @@ namespace AlcoBarrier
                         out string afterState, out string afterSignature, out int afterCount,
                         out string snapshotError))
                 {
-                    Logger.Error($"BlockedUser block={block}, address={userAddress}: " +
+                    Logger.Error($"BlockedUser [{IpAddress}] block={block}, address={userAddress}: " +
                                  $"пост-проверка не удалась: {snapshotError}");
                     return false;
                 }
@@ -272,14 +274,14 @@ namespace AlcoBarrier
                 string expectedState = block ? "Unused" : "Active";
                 if (!string.Equals(afterState, expectedState, StringComparison.OrdinalIgnoreCase))
                 {
-                    Logger.Error($"BlockedUser block={block}, address={userAddress}: " +
+                    Logger.Error($"BlockedUser [{IpAddress}] block={block}, address={userAddress}: " +
                                  $"State={afterState}, ожидался {expectedState} — блокировка не применена");
                     return false;
                 }
 
                 if (beforeCount > 0 && afterCount < beforeCount)
                 {
-                    Logger.Error($"BlockedUser block={block}, address={userAddress}: " +
+                    Logger.Error($"BlockedUser [{IpAddress}] block={block}, address={userAddress}: " +
                                  $"карт было {beforeCount}, стало {afterCount} — потеря карт!");
                     return false;
                 }
@@ -289,7 +291,7 @@ namespace AlcoBarrier
                                              StringComparison.Ordinal);
                 if (cardFieldsChanged)
                 {
-                    Logger.Error($"BlockedUser block={block}, address={userAddress}: " +
+                    Logger.Error($"BlockedUser [{IpAddress}] block={block}, address={userAddress}: " +
                                  "после обновления изменились поля карты " +
                                  $"(до: {beforeSignature}; после: {afterSignature})");
                 }
@@ -298,7 +300,7 @@ namespace AlcoBarrier
                 if (!string.IsNullOrEmpty(othersBefore) &&
                     !string.Equals(othersBefore, othersAfter, StringComparison.Ordinal))
                 {
-                    Logger.Error($"BlockedUser block={block}, address={userAddress}: " +
+                    Logger.Error($"BlockedUser [{IpAddress}] block={block}, address={userAddress}: " +
                                  "изменились состояния других карт пользователя " +
                                  $"(до: {othersBefore}; после: {othersAfter})");
                     return false;
@@ -307,7 +309,7 @@ namespace AlcoBarrier
                 if (cardFieldsChanged)
                     return false;
 
-                Logger.Info($"BlockedUser block={block}, address={userAddress}: State={afterState}");
+                Logger.Info($"BlockedUser [{IpAddress}] block={block}, address={userAddress}: State={afterState}");
                 return true;
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -316,7 +318,8 @@ namespace AlcoBarrier
             }
             catch (Exception e)
             {
-                Logger.Warning($"BlockedUser block={block}, address={userAddress} не выполнено: {e.Message}");
+                Logger.Warning($"BlockedUser [{IpAddress}] block={block}, address={userAddress} не выполнено: " +
+                               ExceptionText.Describe(e));
                 return false;
             }
         }
@@ -331,7 +334,7 @@ namespace AlcoBarrier
                 if (!response.IsSuccessStatusCode)
                 {
                     string body = await ReadBodySnippetAsync(response);
-                    Logger.Warning($"BlockedUser: GET {userAddress} — HTTP {(int)response.StatusCode} " +
+                    Logger.Warning($"BlockedUser [{IpAddress}]: GET {userAddress} — HTTP {(int)response.StatusCode} " +
                                    $"{response.ReasonPhrase}: {body}");
                     return null;
                 }

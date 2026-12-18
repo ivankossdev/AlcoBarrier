@@ -132,7 +132,7 @@ namespace AlcoBarrier
             }
             catch (Exception ex)
             {
-                UpdateInnerageHealth(false, ex.Message);
+                UpdateInnerageHealth(false, ExceptionText.Describe(ex));
             }
             finally
             {

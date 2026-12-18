@@ -144,7 +144,7 @@ namespace AlcoBarrier
             catch (Exception ex)
             {
                 SetClockSyncRetry();
-                Logger.Warning($"Часы устройства: ошибка синхронизации: {ex.Message}; повтор через 10 мин");
+                Logger.Warning($"Часы устройства: ошибка синхронизации: {ExceptionText.Describe(ex)}; повтор через 10 мин");
             }
             finally
             {
@@ -222,7 +222,7 @@ namespace AlcoBarrier
             catch (Exception ex)
             {
                 Logger.Warning($"Часы устройства [{device.IpAddress}]: ошибка синхронизации: " +
-                               $"{ex.Message}; повтор через 10 мин");
+                               $"{ExceptionText.Describe(ex)}; повтор через 10 мин");
                 return true;
             }
         }

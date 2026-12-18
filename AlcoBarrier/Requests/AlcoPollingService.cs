@@ -77,7 +77,7 @@ namespace AlcoBarrier
                     _healthOnlineReported = false;
                     _health?.Invoke(false, _consecutiveFailures);
                     if (_consecutiveFailures == 1)
-                        _warning($"AlcoPolling: ошибка опроса: {ex.Message}");
+                        _warning($"AlcoPolling: ошибка опроса: {ExceptionText.Describe(ex)}");
                 }
 
                 try
@@ -108,7 +108,7 @@ namespace AlcoBarrier
             }
             catch (Exception ex)
             {
-                return Fail($"AlcoReader: ошибка getLogInf: {ex.Message}");
+                return Fail($"AlcoReader: ошибка getLogInf: {ExceptionText.Describe(ex)}");
             }
 
             string lastRecord = ParseMemAddr(result, "LastRecord");
@@ -201,7 +201,7 @@ namespace AlcoBarrier
                 }
                 catch (Exception ex)
                 {
-                    _warning($"AlcoPolling: обработка записи {address} не удалась: {ex.Message}");
+                    _warning($"AlcoPolling: обработка записи {address} не удалась: {ExceptionText.Describe(ex)}");
                     failed = true;
                     break;
                 }
@@ -281,7 +281,7 @@ namespace AlcoBarrier
                 catch (Exception ex)
                 {
                     if (attempt == GetLogRetries)
-                        _warning($"AlcoPolling: getLog({address}) не удался после {attempt} попыток: {ex.Message}");
+                        _warning($"AlcoPolling: getLog({address}) не удался после {attempt} попыток: {ExceptionText.Describe(ex)}");
                 }
 
                 if (!string.IsNullOrEmpty(ParseMemAddr(result, "Records")))

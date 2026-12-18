@@ -62,13 +62,16 @@ namespace AlcoBarrier
             }
             catch (Exception e)
             {
+                string errorText = ExceptionText.Describe(e);
                 if (!_transportErrorLogged)
                 {
                     _transportErrorLogged = true;
-                    Logger.Warning($"AlcoReader [{IpAddress}] {Snippet(request, 120)}: {e.Message}");
+                    Logger.Warning($"AlcoReader [{IpAddress}] {Snippet(request, 120)}: {errorText}");
                 }
 
-                responseBody = $"Message :{e.Message}";
+                // Причину (внутреннее исключение) отдаём и выше: её используют
+                // логи опроса, синхронизации часов и окна сервисного режима.
+                responseBody = $"Message :{errorText}";
             }
 
             return GetNode(responseBody);
