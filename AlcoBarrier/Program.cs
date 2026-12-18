@@ -1,4 +1,6 @@
 using System;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -6,23 +8,58 @@ namespace AlcoBarrier
 {
     internal static class Program
     {
+        // ИЗМЕНЕНО (P2): один экземпляр на все сеансы Windows. Local\ действует
+        // только в пределах сеанса, поэтому два пользователя в RDP могли запустить
+        // два экземпляра на одних и тех же базах и Innerage.
+        private const string SingleInstanceMutexName = @"Global\AlcoBarrier_SingleInstance";
+
         [STAThread]
         static void Main()
         {
-            // ДОБАВЛЕНО (P1): один экземпляр приложения. Два процесса одновременно
-            // конкурировали бы за events и состояние карт в Innerage.
+            Mutex mutex = null;
             bool createdNew;
-            using (var mutex = new Mutex(true, @"Local\AlcoBarrier_SingleInstance", out createdNew))
+            try
             {
-                if (!createdNew)
-                {
-                    MessageBox.Show("AlcoBarrier уже запущен.", "AlcoBarrier",
-                        MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    return;
-                }
+                mutex = CreateSingleInstanceMutex(out createdNew);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Мьютекс существует, но его ACL не позволяет открыть объект.
+                // Это всё равно означает, что экземпляр уже запущен (например,
+                // другим пользователем), поэтому второй запускать нельзя.
+                createdNew = false;
+            }
 
+            if (!createdNew)
+            {
+                // Не держим свой handle, пока показано сообщение: иначе объект
+                // переживёт завершение первого экземпляра и заблокирует следующий запуск.
+                mutex?.Dispose();
+                MessageBox.Show("AlcoBarrier уже запущен.", "AlcoBarrier",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            using (mutex)
+            {
                 Run();
             }
+        }
+
+        /// <summary>
+        /// Создаёт глобальный мьютекс с доступом для всех аутентифицированных
+        /// пользователей. Без явного ACL второй пользователь в другом сеансе
+        /// получит UnauthorizedAccessException вместо createdNew = false.
+        /// </summary>
+        private static Mutex CreateSingleInstanceMutex(out bool createdNew)
+        {
+            var security = new MutexSecurity();
+            security.AddAccessRule(new MutexAccessRule(
+                new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
+                MutexRights.Modify | MutexRights.Synchronize,
+                AccessControlType.Allow));
+
+            return new Mutex(true, SingleInstanceMutexName, out createdNew, security);
         }
 
         private static void Run()
