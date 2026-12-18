@@ -16,6 +16,17 @@ namespace AlcoBarrier
         [STAThread]
         static void Main()
         {
+            // Приложению нужны права администратора: каталог данных закрыт ACL,
+            // а диалог настроек недоступен обычным пользователям.
+            if (!WindowsSecurity.IsAdministrator())
+            {
+                MessageBox.Show(
+                    "AlcoBarrier требует прав администратора. Запустите программу " +
+                    "от имени администратора.",
+                    "AlcoBarrier", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
             Mutex mutex = null;
             bool createdNew;
             try

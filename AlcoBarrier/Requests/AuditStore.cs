@@ -1,7 +1,5 @@
-﻿using System;
+using System;
 using System.IO;
-using System.Security.AccessControl;
-using System.Security.Principal;
 using System.Text;
 
 namespace AlcoBarrier
@@ -10,13 +8,12 @@ namespace AlcoBarrier
     /// Аудит изменений карт: перед блокировкой/разблокировкой сохраняет полный XML
     /// пользователя из Integriti. Снимки хранятся ограниченное время и позволяют
     /// разобрать инцидент/восстановить карту вручную.
+    /// Права на каталог backups задаются общим ACL каталога данных в DataDirectory.
     /// </summary>
     public static class AuditStore
     {
         /// <summary>Срок хранения снимков, дни.</summary>
         public const int RetentionDays = 30;
-
-        private static bool _securityApplied;
 
         /// <summary>Каталог снимков по умолчанию.</summary>
         public static string DefaultDirectory
@@ -94,54 +91,6 @@ namespace AlcoBarrier
         private static void EnsureDirectory(string directory)
         {
             Directory.CreateDirectory(directory);
-
-            if (_securityApplied || !IsAdministrator())
-                return;
-
-            try
-            {
-                var info = new DirectoryInfo(directory);
-                DirectorySecurity security = info.GetAccessControl();
-                security.SetAccessRuleProtection(true, false);
-
-                var admin = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
-                var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
-                const InheritanceFlags inherit =
-                    InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
-
-                security.AddAccessRule(new FileSystemAccessRule(
-                    admin, FileSystemRights.FullControl, inherit, PropagationFlags.None,
-                    AccessControlType.Allow));
-                security.AddAccessRule(new FileSystemAccessRule(
-                    system, FileSystemRights.FullControl, inherit, PropagationFlags.None,
-                    AccessControlType.Allow));
-
-                info.SetAccessControl(security);
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"Аудит Integriti: не удалось ограничить доступ к {directory}: {ex.Message}");
-            }
-            finally
-            {
-                _securityApplied = true;
-            }
-        }
-
-        private static bool IsAdministrator()
-        {
-            try
-            {
-                using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
-                {
-                    return new WindowsPrincipal(identity)
-                        .IsInRole(WindowsBuiltInRole.Administrator);
-                }
-            }
-            catch
-            {
-                return false;
-            }
         }
 
         private static string Sanitize(string value)

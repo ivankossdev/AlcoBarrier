@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Configuration;
 using System.IO;
+using System.Security.AccessControl;
+using System.Security.Principal;
 
 namespace AlcoBarrier
 {
@@ -62,7 +64,92 @@ namespace AlcoBarrier
 
             Directory.CreateDirectory(RootPath);
 
+            // Инициализируем логгер до миграции и ограничения доступа: сообщения
+            // миграции должны попасть в каталог logs, а не в рабочий каталог процесса.
+            Logger.Initialize(LogsPath);
+
+            RestrictAccess();
             MigrateLegacyDatabases();
+        }
+
+        /// <summary>
+        /// Ограничивает доступ к каталогу данных и всем его подкаталогам.
+        /// Пользователи и прочие группы (включая унаследованные ACE от ProgramData)
+        /// прав не получают: только Administrators и SYSTEM. Файлы наследуют права
+        /// от своих каталогов, поэтому новые БД, логи и снимки аудита тоже закрыты.
+        /// </summary>
+        private static void RestrictAccess()
+        {
+            if (!WindowsSecurity.IsAdministrator())
+            {
+                Logger.Warning("DataDirectory: доступ к каталогу данных не ограничен — " +
+                               "требуются права администратора");
+                return;
+            }
+
+            var pending = new Stack<string>();
+            pending.Push(RootPath);
+            bool failed = false;
+
+            while (pending.Count > 0)
+            {
+                string directory = pending.Pop();
+                try
+                {
+                    ApplyDirectorySecurity(directory);
+                }
+                catch (Exception ex)
+                {
+                    failed = true;
+                    Logger.Warning($"DataDirectory: не удалось ограничить доступ к {directory}: " +
+                                   $"{ex.Message}");
+                    continue;
+                }
+
+                try
+                {
+                    foreach (string child in Directory.GetDirectories(directory))
+                        pending.Push(child);
+                }
+                catch (Exception ex)
+                {
+                    failed = true;
+                    Logger.Warning($"DataDirectory: не удалось перечислить подкаталоги {directory}: " +
+                                   $"{ex.Message}");
+                }
+            }
+
+            if (!failed)
+                Logger.Info("DataDirectory: доступ к каталогу данных ограничен " +
+                            "(Administrators, SYSTEM)");
+        }
+
+        private static void ApplyDirectorySecurity(string directory)
+        {
+            new DirectoryInfo(directory).SetAccessControl(CreateDataDirectorySecurity());
+        }
+
+        /// <summary>
+        /// Новый защищённый ACL каталога данных: только Administrators и SYSTEM,
+        /// наследование от ProgramData отключено. Метод вынесен для проверки в тестах.
+        /// </summary>
+        internal static DirectorySecurity CreateDataDirectorySecurity()
+        {
+            var administrators = new SecurityIdentifier(
+                WellKnownSidType.BuiltinAdministratorsSid, null);
+            var system = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            const InheritanceFlags inheritance =
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+
+            var security = new DirectorySecurity();
+            security.SetAccessRuleProtection(true, false);
+            security.AddAccessRule(new FileSystemAccessRule(administrators,
+                FileSystemRights.FullControl, inheritance, PropagationFlags.None,
+                AccessControlType.Allow));
+            security.AddAccessRule(new FileSystemAccessRule(system,
+                FileSystemRights.FullControl, inheritance, PropagationFlags.None,
+                AccessControlType.Allow));
+            return security;
         }
 
         /// <summary>

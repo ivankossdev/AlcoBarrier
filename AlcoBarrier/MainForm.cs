@@ -466,6 +466,13 @@ namespace AlcoBarrier
 
         private void OpenSettings()
         {
+            if (!WindowsSecurity.IsAdministrator())
+            {
+                MessageBox.Show(this, "Настройки доступны только администратору.",
+                    "AlcoBarrier", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
             using (var form = new SettingsForm(_host.SettingsDb))
             {
                 if (form.ShowDialog(this) != DialogResult.OK)
